@@ -9,6 +9,7 @@
     "dev:core": "pnpm --filter @chief/core dev",
     "dev:web": "pnpm --filter @chief/web dev",
     "build": "pnpm --filter @chief/types build && pnpm --filter @chief/core build && pnpm --filter @chief/web build",
+    "test": "pnpm --filter @chief/core test",
     "clean": "pnpm -r exec rm -rf dist node_modules"
   },
   "devDependencies": {

@@ -1,6 +1,6 @@
 import { eq, asc, desc } from "drizzle-orm";
 import { EventEmitter } from "node:events";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import type {
   Mission,
   Task,
@@ -455,9 +455,16 @@ export class MissionManager {
     description: string;
     payload: string;
     riskLevel: RiskLevel;
+    workspaceRoot?: string;
+    ttlMs?: number;
   }): Promise<ApprovalRequest> {
     const id = `approval_${randomUUID()}`;
-    const now = new Date().toISOString();
+    const now = new Date();
+    const createdAt = now.toISOString();
+    const ttl = input.ttlMs ?? 600_000;
+    const expiresAt = new Date(now.getTime() + ttl).toISOString();
+    const workspaceRoot = input.workspaceRoot ?? process.cwd();
+    const payloadHash = createHash("sha256").update(input.payload).digest("hex");
 
     const [record] = await this.dbCtx.db
       .insert(approvals)
@@ -467,9 +474,12 @@ export class MissionManager {
         actionType: input.actionType,
         description: input.description,
         payload: input.payload,
+        payloadHash,
+        workspaceRoot,
         riskLevel: input.riskLevel,
         status: "PENDING",
-        createdAt: now,
+        createdAt,
+        expiresAt,
       })
       .returning();
 
@@ -481,7 +491,7 @@ export class MissionManager {
       description: input.description,
       diffOrCommand: input.payload,
       riskLevel: input.riskLevel,
-      timestamp: now,
+      timestamp: createdAt,
     });
 
     return {
@@ -490,9 +500,13 @@ export class MissionManager {
       actionType: record.actionType as "file_write" | "command_exec" | "network_request",
       description: record.description,
       payload: record.payload,
+      payloadHash: record.payloadHash,
+      workspaceRoot: record.workspaceRoot,
       riskLevel: record.riskLevel as RiskLevel,
       status: record.status as ApprovalStatus,
       createdAt: record.createdAt,
+      expiresAt: record.expiresAt,
+      respondedAt: record.respondedAt ?? undefined,
     };
   }
 

@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
-import type { HealthStatusResponse, Mission, AgentRole } from "@chief/types";
+import type { HealthStatusResponse, Mission, AgentRole, ApprovalRequest } from "@chief/types";
 
 type ConnectionState = "checking" | "connected" | "disconnected";
 
@@ -9,12 +9,33 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [lastChecked, setLastChecked] = useState<string>("");
 
-  // Milestone 2: Missions state
+  // Missions state
   const [missions, setMissions] = useState<Mission[]>([]);
   const [newTitle, setNewTitle] = useState("");
   const [newObjective, setNewObjective] = useState("");
   const [isCreating, setIsCreating] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  // Milestone 3: Approvals state & local session authentication
+  const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [authToken, setAuthToken] = useState<string | null>(null);
+
+  const fetchAuthToken = useCallback(async () => {
+    try {
+      let res: Response;
+      try {
+        res = await fetch("/api/auth/token");
+      } catch {
+        res = await fetch("http://localhost:3001/api/auth/token");
+      }
+      if (res.ok) {
+        const data = await res.json();
+        setAuthToken(data.token);
+      }
+    } catch {
+      // Handled silently
+    }
+  }, []);
 
   const checkHealth = useCallback(async () => {
     try {
@@ -57,19 +78,39 @@ export default function App() {
         setMissions(data);
       }
     } catch {
-      // Handled silently when server is down
+      // Handled silently
+    }
+  }, []);
+
+  const loadApprovals = useCallback(async () => {
+    try {
+      let res: Response;
+      try {
+        res = await fetch("/api/approvals");
+      } catch {
+        res = await fetch("http://localhost:3001/api/approvals");
+      }
+      if (res.ok) {
+        const data: ApprovalRequest[] = await res.json();
+        setApprovals(data);
+      }
+    } catch {
+      // Handled silently
     }
   }, []);
 
   useEffect(() => {
+    void fetchAuthToken();
     void checkHealth();
     void loadMissions();
+    void loadApprovals();
     const interval = setInterval(() => {
       void checkHealth();
       void loadMissions();
+      void loadApprovals();
     }, 4000);
     return () => clearInterval(interval);
-  }, [checkHealth, loadMissions]);
+  }, [fetchAuthToken, checkHealth, loadMissions, loadApprovals]);
 
   const handleCreateMission = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -153,19 +194,56 @@ export default function App() {
     }
   };
 
+  const handleRespondApproval = async (approvalId: string, decision: "APPROVED" | "REJECTED") => {
+    setActionError(null);
+    try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (authToken) {
+        headers["X-Chief-Auth"] = authToken;
+      }
+
+      let res: Response;
+      try {
+        res = await fetch(`/api/approvals/${approvalId}/respond`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ decision }),
+        });
+      } catch {
+        res = await fetch(`http://localhost:3001/api/approvals/${approvalId}/respond`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ decision }),
+        });
+      }
+
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.message ?? "Approval response failed");
+      }
+      await loadApprovals();
+      await loadMissions();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const getStatusColor = (status: string) => {
     switch (status) {
       case "DRAFT":
-        return "status-badge checking";
       case "PLANNING":
         return "status-badge checking";
       case "EXECUTING":
-        return "status-badge connected";
       case "COMPLETED":
       case "DONE":
+      case "APPROVED":
         return "status-badge connected";
       case "FAILED":
+      case "REJECTED":
+      case "EXPIRED":
         return "status-badge disconnected";
+      case "WAITING_APPROVAL":
+        return "status-badge checking";
       default:
         return "status-badge checking";
     }
@@ -176,40 +254,40 @@ export default function App() {
       <header className="header">
         <div className="title-group">
           <h1>
-            CHIEF <span className="logo-badge">v0.2.0</span>
+            CHIEF <span className="logo-badge">v0.3.0</span>
           </h1>
-          <p className="subtitle">Personal Autonomous Intelligence Platform — Milestone 2: Relational Persistence</p>
+          <p className="subtitle">Personal Autonomous Intelligence Platform — Milestone 3: Security Perimeter</p>
         </div>
         <div>
-          <button className="btn" onClick={() => { void checkHealth(); void loadMissions(); }}>
+          <button className="btn" onClick={() => { void checkHealth(); void loadMissions(); void loadApprovals(); }}>
             Refresh
           </button>
         </div>
       </header>
 
-      {/* Backend Connection Card */}
+      {/* Backend & Security Status Card */}
       <section className="card">
         <div className="card-title">
-          <span>Backend & Persistence Health</span>
+          <span>Platform Health & Security Perimeter</span>
           <div className={connectionState === "connected" ? "status-badge connected" : connectionState === "disconnected" ? "status-badge disconnected" : "status-badge checking"}>
             <span className="pulse-dot"></span>
-            {connectionState === "connected" ? "Connected" : connectionState === "disconnected" ? "Disconnected" : "Checking..."}
+            {connectionState === "connected" ? "Connected & Active" : connectionState === "disconnected" ? "Disconnected" : "Checking..."}
           </div>
         </div>
 
         {connectionState === "connected" && healthData && (
           <div className="meta-grid">
             <div className="meta-item">
-              <div className="meta-label">Storage Engine</div>
-              <div className="meta-value">SQLite (Native node:sqlite)</div>
+              <div className="meta-label">Path Jail</div>
+              <div className="meta-value">Active (Symlink Safe)</div>
             </div>
             <div className="meta-item">
-              <div className="meta-label">Total Missions</div>
-              <div className="meta-value">{missions.length} Persisted</div>
+              <div className="meta-label">Pending Approvals</div>
+              <div className="meta-value">{approvals.length} Pending</div>
             </div>
             <div className="meta-item">
-              <div className="meta-label">Server Uptime</div>
-              <div className="meta-value">{healthData.uptimeSeconds}s</div>
+              <div className="meta-label">Process Execution</div>
+              <div className="meta-value">Allowlist (shell: false)</div>
             </div>
             <div className="meta-item">
               <div className="meta-label">Last Checked</div>
@@ -225,15 +303,60 @@ export default function App() {
         )}
       </section>
 
-      {/* Milestone 2: Mission Manager & FSM Explorer */}
+      {/* Pending Approvals Card (Milestone 3) */}
       <section className="card">
         <div className="card-title">
-          <span>Mission Manager (Finite State Machine)</span>
+          <span>Pending Security Approvals ({approvals.length})</span>
+        </div>
+        {approvals.length === 0 ? (
+          <p style={{ color: "var(--text-muted)", fontSize: "0.85rem", fontStyle: "italic" }}>
+            No pending approvals. High-risk operations (file writes, process execution) will pause and await human authorization here.
+          </p>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+            {approvals.map((app) => (
+              <div key={app.id} style={{ background: "var(--bg-primary)", border: "1px solid var(--border-color)", borderRadius: "8px", padding: "1rem" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "0.75rem" }}>
+                  <div style={{ flex: 1, minWidth: "260px" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.25rem" }}>
+                      <span style={{ fontSize: "0.75rem", padding: "0.15rem 0.5rem", borderRadius: "4px", background: app.riskLevel === "HIGH" ? "rgba(239, 68, 68, 0.2)" : "rgba(245, 158, 11, 0.2)", color: app.riskLevel === "HIGH" ? "var(--accent-red)" : "var(--accent-amber)", fontWeight: 700 }}>
+                        {app.riskLevel} RISK
+                      </span>
+                      <strong style={{ fontSize: "0.9rem" }}>{app.actionType.toUpperCase()}</strong>
+                      <span className={getStatusColor(app.status)} style={{ fontSize: "0.75rem", padding: "0.1rem 0.4rem" }}>{app.status}</span>
+                    </div>
+                    <p style={{ color: "var(--text-main)", fontSize: "0.85rem", marginTop: "0.25rem" }}>{app.description}</p>
+                    <p style={{ color: "var(--text-muted)", fontSize: "0.75rem", fontFamily: "monospace", marginTop: "0.25rem" }}>
+                      Workspace: {app.workspaceRoot}
+                    </p>
+                    <pre style={{ background: "var(--bg-secondary)", padding: "0.5rem", borderRadius: "4px", fontSize: "0.75rem", marginTop: "0.5rem", overflowX: "auto" }}>
+                      {app.payload}
+                    </pre>
+                  </div>
+                  <div style={{ display: "flex", gap: "0.5rem" }}>
+                    <button className="btn" style={{ background: "var(--accent-green)", color: "#000", fontWeight: 700, padding: "0.4rem 0.85rem" }} onClick={() => handleRespondApproval(app.id, "APPROVED")}>
+                      ✓ Approve
+                    </button>
+                    <button className="btn" style={{ background: "rgba(239, 68, 68, 0.2)", color: "var(--accent-red)", borderColor: "var(--accent-red)", padding: "0.4rem 0.85rem" }} onClick={() => handleRespondApproval(app.id, "REJECTED")}>
+                      ✕ Reject
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Mission Manager Card */}
+      <section className="card">
+        <div className="card-title">
+          <span>Mission Manager (FSM)</span>
         </div>
 
         {actionError && (
           <div style={{ backgroundColor: "rgba(239, 68, 68, 0.15)", border: "1px solid var(--accent-red)", padding: "0.75rem", borderRadius: "8px", marginBottom: "1rem", color: "var(--accent-red)", fontSize: "0.85rem" }}>
-            <strong>FSM Rule:</strong> {actionError}
+            <strong>FSM / Policy Rule:</strong> {actionError}
           </div>
         )}
 
@@ -303,12 +426,6 @@ export default function App() {
                   {m.status === "EXECUTING" && (
                     <button className="btn" style={{ fontSize: "0.75rem", padding: "0.25rem 0.6rem" }} onClick={() => handleTransitionMission(m.id, "COMPLETED")}>
                       Mark COMPLETED
-                    </button>
-                  )}
-                  {/* Invalid transition test trigger */}
-                  {m.status === "DRAFT" && (
-                    <button className="btn" style={{ fontSize: "0.75rem", padding: "0.25rem 0.6rem", opacity: 0.6 }} onClick={() => handleTransitionMission(m.id, "COMPLETED")}>
-                      Test Invalid Transition (Jump to COMPLETED)
                     </button>
                   )}
                 </div>

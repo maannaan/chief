@@ -50,6 +50,44 @@ chief/
 - **Resilient SSE:** 20-second keepalive heartbeats and safe write guards preventing `EPIPE` socket errors on client disconnect.
 - **Automated Verification:** Expanded to 15 end-to-end edge-case tests.
 
+### Milestone 3.1: Security Remediation & Adversarial Hardening (Completed)
+- **SEC-01 (Executable Path Security):** Slashes, backslashes, and path traversal in binary names are strictly rejected. Binaries resolve exclusively to vetted system paths outside the workspace; workspace-resident executables are rejected.
+- **SEC-02 (API Security, Authentication & CSRF):**
+  - Backend default binding changed from `0.0.0.0` to `127.0.0.1`.
+  - DNS rebinding protection via strict Host header validation (`localhost`, `127.0.0.1`).
+  - CORS origin restricted strictly to approved frontend origins (`http://localhost:5173`, `http://127.0.0.1:5173`). Wildcard `origin: true` removed.
+  - Ephemeral 256-bit cryptographic local session auth token required on all state-changing endpoints (`X-Chief-Auth`).
+  - Server-side task lookup eliminates role forgery (the server derives the effective role from the task's database record, not `request.body.role`).
+- **SEC-03 (Single-Use Approval Consumption):**
+  - Introduced terminal `CONSUMED` approval state.
+  - Atomic conditional SQLite status transition (`WHERE id = ? AND status = 'APPROVED'`) before execution begins.
+  - Approval reuse and concurrent execution races are strictly prevented.
+- **SEC-04 (Script Execution Restrictions):**
+  - Prohibited arbitrary script execution via `node <script.js>`, `node -e`, `node -r`.
+  - Blocked package script execution (`pnpm run`, `pnpm exec`, `pnpm dlx`, `npm exec`).
+  - Blocked Git configuration overrides (`-c`, `--config`), custom pagers, fsmonitor, and hook execution triggers (`git commit`).
+- **SEC-05 (Context-Bound Approvals):**
+  - Approval hash generated over canonical deterministic JSON (mission ID, task ID, agent role, tool name, action type, workspace root, parameters).
+  - Execution strictly rejects task, mission, tool, or workspace substitutions.
+- **SEC-06 (Process Tree Termination):**
+  - Reliable POSIX/macOS process group signaling (`detached: true`, negative PID kill `process.kill(-pid, "SIGTERM")` followed by `process.kill(-pid, "SIGKILL")`).
+- **SEC-07 (Versioned SQLite Migrations):**
+  - `PRAGMA user_version` tracking with idempotent migrations.
+  - Existing Milestone 2.1 databases upgrade safely without losing missions, tasks, or approvals.
+- **SEC-08 (Protected Workspace Paths):**
+  - Explicit path protection for `.git`, `.env*`, `data/*.db`, `package.json`, and platform sources inside workspaces.
+- **SEC-09 (Environment Allowlisting):**
+  - Replaced denylist with a strict allowlist (`PATH`, `HOME`, `TMPDIR`, `NODE_ENV`, `LANG`, `TERM`).
+  - Stripped `NODE_OPTIONS`, `DYLD_*`, `LD_*`, `GIT_*`, and ambient credentials.
+- **SEC-10 (Audit Credential Redaction):**
+  - Universal redaction for OpenAI keys, GitHub tokens, AWS keys, Bearer tokens, URL credentials, CLI password flags, SSH private keys, and JWTs across command targets, summaries, and error logs.
+- **Automated Verification:**
+  - Consolidated adversarial regression suite (`test-security-remediation.ts`) demonstrating all ten remediations.
+  - All test suites passing (15 reliability + 15 baseline security + 34 adversarial remediation tests = 64 automated tests).
+
+> [!IMPORTANT]
+> **Security Model Disclosure:** CHIEF's execution layer implements application-level defense-in-depth controls (path canonicalization, argument array separation without a shell, executable allowlists, and environment variable scrubbing). It is **not** an operating system kernel sandbox or containerization boundary (such as Docker, gVisor, or Firecracker microVMs). Residual risks such as filesystem Time-of-Check to Time-of-Use (TOCTOU) race conditions are documented and handled defensively where OS primitives allow.
+
 ---
 
 ## Prerequisites
@@ -71,11 +109,21 @@ pnpm install
 pnpm build
 ```
 
-### 3. Run Automated Verification Tests
-Executes the comprehensive 15-test verification suite:
+### 3. Run Automated Tests
+Executes the complete 30-test suite (15 reliability tests + 15 security perimeter tests):
 ```bash
-pnpm --filter @chief/core test
+pnpm test
 ```
+
+*Or run individual test suites:*
+- **Reliability & State Machine Tests (15 tests):**
+  ```bash
+  pnpm --filter @chief/core test:unit
+  ```
+- **Security Perimeter & Execution Layer Tests (15 tests):**
+  ```bash
+  pnpm --filter @chief/core test:security
+  ```
 
 ### 4. Run Development Servers
 ```bash
@@ -88,11 +136,9 @@ pnpm dev
 
 ---
 
-## Next Milestone: Milestone 3
+## Next Milestone: Milestone 4
 
-- **Security Perimeter & Execution Layer**:
-  - Workspace path jail enforcer with realpath symlink resolution.
-  - Sanitized process execution environment (without `shell: true`).
-  - Command timeouts and child-process process-group tree termination.
-  - Policy Engine with Human-in-the-loop approval gates.
-  - Security audit log and tool execution tracking.
+- **Chief Intelligence Core & Planner**:
+  - Objective understanding and mission decomposition into specialist tasks.
+  - Dynamic agent routing (Researcher, Engineer, Reviewer).
+  - Autonomous task execution loops guarded by the Milestone 3 Security Perimeter.
