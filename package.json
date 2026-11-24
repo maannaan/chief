@@ -1,0 +1,17 @@
+{
+  "name": "chief",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CHIEF — Personal Autonomous Intelligence Platform",
+  "packageManager": "pnpm@12.23.0",
+  "scripts": {
+    "dev": "pnpm --parallel --filter @chief/core --filter @chief/web dev",
+    "dev:core": "pnpm --filter @chief/core dev",
+    "dev:web": "pnpm --filter @chief/web dev",
+    "build": "pnpm --filter @chief/types build && pnpm --filter @chief/core build && pnpm --filter @chief/web build",
+    "clean": "pnpm -r exec rm -rf dist node_modules"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  }
+}
