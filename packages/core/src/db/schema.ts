@@ -1,4 +1,4 @@
-import { sqliteTable, text, integer } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, index } from "drizzle-orm/sqlite-core";
 
 export const missions = sqliteTable("missions", {
   id: text("id").primaryKey(),
@@ -28,7 +28,10 @@ export const tasks = sqliteTable("tasks", {
   outputSummary: text("output_summary"),
   createdAt: text("created_at").notNull(),
   completedAt: text("completed_at"),
-});
+}, (table) => [
+  index("idx_tasks_mission_id").on(table.missionId),
+  index("idx_tasks_status").on(table.status),
+]);
 
 export const approvals = sqliteTable("approvals", {
   id: text("id").primaryKey(),
@@ -48,7 +51,9 @@ export const approvals = sqliteTable("approvals", {
   }).notNull().default("PENDING"),
   createdAt: text("created_at").notNull(),
   respondedAt: text("responded_at"),
-});
+}, (table) => [
+  index("idx_approvals_task_id").on(table.taskId),
+]);
 
 export const artifacts = sqliteTable("artifacts", {
   id: text("id").primaryKey(),
@@ -60,4 +65,6 @@ export const artifacts = sqliteTable("artifacts", {
     enum: ["file", "diff", "report"],
   }).notNull(),
   createdAt: text("created_at").notNull(),
-});
+}, (table) => [
+  index("idx_artifacts_task_id").on(table.taskId),
+]);

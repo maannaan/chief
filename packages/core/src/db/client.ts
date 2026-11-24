@@ -73,6 +73,12 @@ export function initDatabase(dbPath?: string): DatabaseContext {
       artifact_type TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    -- Foreign-key lookup indexes for high-performance joins
+    CREATE INDEX IF NOT EXISTS idx_tasks_mission_id ON tasks(mission_id);
+    CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+    CREATE INDEX IF NOT EXISTS idx_approvals_task_id ON approvals(task_id);
+    CREATE INDEX IF NOT EXISTS idx_artifacts_task_id ON artifacts(task_id);
   `);
 
   const db = drizzle(

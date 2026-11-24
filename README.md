@@ -37,9 +37,18 @@ chief/
 - **Mission Manager** deterministic Finite State Machine (FSM) controlling valid state transitions:
   - Missions: `DRAFT` $\rightarrow$ `PLANNING` $\rightarrow$ `EXECUTING` $\rightarrow$ `WAITING_APPROVAL` $\rightarrow$ `COMPLETED` / `FAILED`.
   - Tasks: `PENDING` $\rightarrow$ `IN_PROGRESS` $\rightarrow$ `WAITING_APPROVAL` $\rightarrow$ `VERIFYING` $\rightarrow$ `DONE` / `FAILED`.
-- REST endpoints for mission creation, inspection, task assignment, and state transitions.
-- Automated test suite with 10 end-to-end verification tests.
-- Interactive Mission Explorer in the Web UI.
+
+### Milestone 2.1: Reliability & Integrity Hardening (Completed)
+- **Cross-Entity Guards:**
+  - Missions cannot transition to `COMPLETED` if any task is not `DONE`.
+  - Zero-task missions cannot be marked `COMPLETED` (requires at least one verified task).
+  - Tasks cannot be transitioned unless the parent mission is in `EXECUTING` state.
+  - Tasks cannot be added to finished (`COMPLETED` or `FAILED`) missions.
+- **Transactional Integrity:** Task batch creation (`addTasks`) runs inside an immediate SQLite transaction with automatic rollback on error.
+- **Foreign-Key Indexes:** Added 4 SQLite indexes (`idx_tasks_mission_id`, `idx_tasks_status`, `idx_approvals_task_id`, `idx_artifacts_task_id`) to optimize join queries.
+- **REST Boundary Validation:** Strict string length limits (titles $\le 255$, descriptions $\le 5000$) and enum validations on all route inputs.
+- **Resilient SSE:** 20-second keepalive heartbeats and safe write guards preventing `EPIPE` socket errors on client disconnect.
+- **Automated Verification:** Expanded to 15 end-to-end edge-case tests.
 
 ---
 
@@ -63,7 +72,7 @@ pnpm build
 ```
 
 ### 3. Run Automated Verification Tests
-Executes the Milestone 2 persistence and FSM transition test suite:
+Executes the comprehensive 15-test verification suite:
 ```bash
 pnpm --filter @chief/core test
 ```
@@ -79,49 +88,11 @@ pnpm dev
 
 ---
 
-## Mission REST Endpoints
-
-| Method | Endpoint | Description |
-| :--- | :--- | :--- |
-| `GET` | `/api/health` | Backend status, version, and server uptime. |
-| `GET` | `/api/missions` | List all persisted missions with their ordered tasks. |
-| `POST` | `/api/missions` | Create a new mission in `DRAFT` state (`{ title, objective }`). |
-| `GET` | `/api/missions/:id` | Get mission details by ID. |
-| `POST` | `/api/missions/:id/tasks` | Append tasks with agent roles (`researcher`, `engineer`, `reviewer`). |
-| `POST` | `/api/missions/:id/status` | Advance mission state (strictly enforced by FSM). |
-| `POST` | `/api/tasks/:id/status` | Advance task state (enforces `VERIFYING` before `DONE`). |
-| `GET` | `/api/events` | Real-time Server-Sent Events (SSE) stream for live updates. |
-
----
-
-## Verifying Milestone 2 Manually
-
-### 1. Run the Test Suite
-```bash
-pnpm --filter @chief/core test
-```
-All 10 tests will execute, validating:
-- Database creation and foreign key constraints.
-- Valid mission status progression (`DRAFT` $\rightarrow$ `PLANNING` $\rightarrow$ `EXECUTING` $\rightarrow$ `COMPLETED`).
-- Valid task progression (`PENDING` $\rightarrow$ `IN_PROGRESS` $\rightarrow$ `VERIFYING` $\rightarrow$ `DONE`).
-- Rejection of invalid transitions (e.g. attempting to jump from `DRAFT` directly to `COMPLETED`).
-- Fastify HTTP endpoint response codes (`201 Created`, `200 OK`, `400 Bad Request`).
-
-### 2. Verify in the Browser
-1. Start the dev servers with `pnpm dev`.
-2. Navigate to `http://localhost:5173`.
-3. Fill in the **Create Mission** form and click **+ Create Mission**.
-4. Observe the newly created mission card in `DRAFT` state.
-5. Click **+ Add 3 Specialist Tasks** to append sequenced tasks.
-6. Click **Advance to PLANNING** $\rightarrow$ **Advance to EXECUTING**.
-7. Click **Test Invalid Transition** to observe how the FSM rejects invalid jumps and displays the error rule.
-
----
-
 ## Next Milestone: Milestone 3
 
 - **Security Perimeter & Execution Layer**:
-  - Workspace path jail enforcer.
-  - Environment scrubber and execution timeouts.
+  - Workspace path jail enforcer with realpath symlink resolution.
+  - Sanitized process execution environment (without `shell: true`).
+  - Command timeouts and child-process process-group tree termination.
   - Policy Engine with Human-in-the-loop approval gates.
-  - Sandboxed file manipulation and terminal tools.
+  - Security audit log and tool execution tracking.

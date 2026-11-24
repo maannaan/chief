@@ -20,10 +20,10 @@ export class InvalidStateTransitionError extends Error {
     public readonly entity: "mission" | "task",
     public readonly entityId: string,
     public readonly currentStatus: string,
-    public readonly targetStatus: string
+    public readonly targetOrReason: string
   ) {
     super(
-      `Invalid ${entity} state transition for [${entityId}]: '${currentStatus}' -> '${targetStatus}'`
+      `Invalid ${entity} state transition for [${entityId}]: '${currentStatus}' -> ${targetOrReason}`
     );
     this.name = "InvalidStateTransitionError";
   }
@@ -58,7 +58,6 @@ export class MissionManager {
   private eventBus = new EventEmitter();
 
   constructor(private dbCtx: DatabaseContext) {
-    // Increase listener limit for multiple SSE clients
     this.eventBus.setMaxListeners(100);
   }
 
@@ -199,7 +198,7 @@ export class MissionManager {
   }
 
   /**
-   * Append tasks to an existing mission
+   * Append tasks to an existing mission within an atomic SQLite transaction
    */
   public async addTasks(
     missionId: string,
@@ -214,44 +213,78 @@ export class MissionManager {
       throw new EntityNotFoundError("Mission", missionId);
     }
 
+    // Guard: Prevent task creation on completed or failed missions
+    if (mission.status === "COMPLETED" || mission.status === "FAILED") {
+      throw new InvalidStateTransitionError(
+        "mission",
+        missionId,
+        mission.status,
+        `Cannot add tasks to a finished mission (${mission.status}).`
+      );
+    }
+
     const existingCount = mission.tasks.length;
     const now = new Date().toISOString();
-
     const createdTasks: Task[] = [];
-    for (let i = 0; i < tasksInput.length; i++) {
-      const input = tasksInput[i];
-      const id = `task_${randomUUID()}`;
-      const sequenceOrder = existingCount + i;
 
-      const [created] = await this.dbCtx.db
-        .insert(tasks)
-        .values({
-          id,
-          missionId,
-          title: input.title,
-          description: input.description,
-          agentRole: input.agentRole,
-          status: "PENDING",
-          sequenceOrder,
-          createdAt: now,
-        })
-        .returning();
+    // Atomic SQLite Transaction
+    this.dbCtx.sqlite.exec("BEGIN IMMEDIATE TRANSACTION;");
+    try {
+      for (let i = 0; i < tasksInput.length; i++) {
+        const input = tasksInput[i];
 
-      const task: Task = {
-        id: created.id,
-        missionId: created.missionId,
-        title: created.title,
-        description: created.description,
-        agentRole: created.agentRole as AgentRole,
-        status: created.status as TaskStatus,
-        sequenceOrder: created.sequenceOrder,
-        createdAt: created.createdAt,
-      };
+        if (!input.title || typeof input.title !== "string" || !input.title.trim()) {
+          throw new Error(`Task #${i + 1} has an empty or invalid 'title'.`);
+        }
+        if (!input.description || typeof input.description !== "string" || !input.description.trim()) {
+          throw new Error(`Task #${i + 1} has an empty or invalid 'description'.`);
+        }
+        if (!["researcher", "engineer", "reviewer"].includes(input.agentRole)) {
+          throw new Error(`Task #${i + 1} has an invalid agentRole '${input.agentRole}'.`);
+        }
 
-      createdTasks.push(task);
+        const id = `task_${randomUUID()}`;
+        const sequenceOrder = existingCount + i;
+
+        const [created] = await this.dbCtx.db
+          .insert(tasks)
+          .values({
+            id,
+            missionId,
+            title: input.title.trim(),
+            description: input.description.trim(),
+            agentRole: input.agentRole,
+            status: "PENDING",
+            sequenceOrder,
+            createdAt: now,
+          })
+          .returning();
+
+        const task: Task = {
+          id: created.id,
+          missionId: created.missionId,
+          title: created.title,
+          description: created.description,
+          agentRole: created.agentRole as AgentRole,
+          status: created.status as TaskStatus,
+          sequenceOrder: created.sequenceOrder,
+          createdAt: created.createdAt,
+        };
+
+        createdTasks.push(task);
+      }
+
+      this.dbCtx.sqlite.exec("COMMIT;");
+    } catch (err) {
+      this.dbCtx.sqlite.exec("ROLLBACK;");
+      throw err;
+    }
+
+    // Emit events after successful transaction commit
+    for (const task of createdTasks) {
       this.emitEvent({
         type: "task_status",
-        taskId: id,
+        taskId: task.id,
         status: "PENDING",
         timestamp: now,
       });
@@ -261,7 +294,7 @@ export class MissionManager {
   }
 
   /**
-   * Deterministic transition for Mission state
+   * Deterministic transition for Mission state with cross-entity verification
    */
   public async transitionMissionStatus(
     missionId: string,
@@ -278,13 +311,41 @@ export class MissionManager {
         "mission",
         missionId,
         mission.status,
-        targetStatus
+        `'${targetStatus}'`
       );
+    }
+
+    // Cross-Entity Rule 1: Mission Completion Verification
+    if (targetStatus === "COMPLETED") {
+      // Behavior for 0 tasks: Cannot complete without at least one verified task
+      if (mission.tasks.length === 0) {
+        throw new InvalidStateTransitionError(
+          "mission",
+          missionId,
+          mission.status,
+          "Cannot complete mission with 0 tasks; at least one verified task is required."
+        );
+      }
+
+      // Behavior for unfinished tasks: All tasks must be in DONE state
+      const unfinishedTasks = mission.tasks.filter((t) => t.status !== "DONE");
+      if (unfinishedTasks.length > 0) {
+        const details = unfinishedTasks
+          .map((t) => `'${t.title}' [${t.status}]`)
+          .join(", ");
+        throw new InvalidStateTransitionError(
+          "mission",
+          missionId,
+          mission.status,
+          `Cannot complete mission while ${unfinishedTasks.length} task(s) are not DONE: ${details}`
+        );
+      }
     }
 
     const now = new Date().toISOString();
     const isTerminal = targetStatus === "COMPLETED" || targetStatus === "FAILED";
 
+    // Atomic update
     await this.dbCtx.db
       .update(missions)
       .set({
@@ -305,7 +366,7 @@ export class MissionManager {
   }
 
   /**
-   * Deterministic transition for Task state
+   * Deterministic transition for Task state with parent mission checks
    */
   public async transitionTaskStatus(
     taskId: string,
@@ -328,7 +389,26 @@ export class MissionManager {
         "task",
         taskId,
         currentStatus,
-        targetStatus
+        `'${targetStatus}'`
+      );
+    }
+
+    // Cross-Entity Rule 2: Parent mission must be in EXECUTING state
+    const [parentMission] = await this.dbCtx.db
+      .select()
+      .from(missions)
+      .where(eq(missions.id, current.missionId));
+
+    if (!parentMission) {
+      throw new EntityNotFoundError("Mission", current.missionId);
+    }
+
+    if (parentMission.status !== "EXECUTING") {
+      throw new InvalidStateTransitionError(
+        "task",
+        taskId,
+        currentStatus,
+        `Cannot transition task when parent mission is not in EXECUTING state (current parent status: '${parentMission.status}').`
       );
     }
 
