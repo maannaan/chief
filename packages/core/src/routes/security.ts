@@ -13,7 +13,7 @@ interface SecurityRoutesOptions {
   authToken: string;
 }
 
-function verifyAuthAndOrigin(
+export function verifyAuthAndOrigin(
   request: FastifyRequest,
   reply: FastifyReply,
   expectedToken: string
@@ -61,6 +61,7 @@ export const securityRoutes: FastifyPluginAsync<SecurityRoutesOptions> = async (
   const { executionEngine, authToken } = options;
   const approvalEngine = executionEngine.getApprovalEngine();
   const auditLogger = executionEngine.getAuditLogger();
+  const workspaceRegistry = executionEngine.getWorkspaceRegistry();
 
   // GET /api/approvals - List pending approval requests
   fastify.get<{
@@ -185,5 +186,138 @@ export const securityRoutes: FastifyPluginAsync<SecurityRoutesOptions> = async (
       return;
     }
     return auditLogger.listLogs(request.query);
+  });
+
+  // POST /api/workspaces/trust - Explicitly grant verification trust to a workspace
+  fastify.post<{
+    Body: { workspacePath?: string; grantedBy?: string; confirmed?: boolean };
+  }>("/api/workspaces/trust", async (request, reply) => {
+    if (!verifyAuthAndOrigin(request, reply, authToken)) {
+      return;
+    }
+
+    const { workspacePath, grantedBy = "human_user", confirmed } = request.body ?? {};
+    if (!workspacePath || typeof workspacePath !== "string") {
+      return reply.status(400).send({
+        error: "BadRequest",
+        message: "Field 'workspacePath' is required.",
+      });
+    }
+
+    // Explicit confirmation of verification execution risk required
+    if (confirmed !== true) {
+      return reply.status(400).send({
+        error: "ConfirmationRequired",
+        message:
+          "Explicit confirmation required: Verification executes workspace-controlled code (package scripts) which may access the network and cause side effects. Set 'confirmed: true' to grant trust.",
+        warning:
+          "WARNING: Verification executes workspace-controlled package scripts which may access the network and perform side effects. This runs with application-level process controls, not an OS kernel sandbox.",
+      });
+    }
+
+    try {
+      const result = workspaceRegistry.grantVerificationTrust(workspacePath, grantedBy);
+
+      // Remediation 2: Audit log trust grant
+      const now = new Date().toISOString();
+      await auditLogger.log({
+        missionId: "system",
+        taskId: "system",
+        agentRole: "reviewer",
+        toolName: "run_approved_verification",
+        operation: "grant_workspace_trust",
+        workspaceRoot: result.canonicalPath,
+        targetPathOrCommand: workspacePath,
+        approvalDecision: "HUMAN_APPROVED",
+        status: "SUCCESS",
+        outputSummary: JSON.stringify({ ...result, confirmed: true }),
+        startedAt: now,
+        completedAt: now,
+        durationMs: 0,
+      });
+
+      return reply.status(200).send({
+        status: "TRUSTED",
+        warning:
+          "WARNING: Verification executes workspace-controlled package scripts which may access the network and perform side effects. Application-level process controls are active.",
+        ...result,
+      });
+    } catch (err) {
+      if (err instanceof SecurityBoundaryError) {
+        return reply.status(400).send({ error: "SecurityError", message: err.message });
+      }
+      throw err;
+    }
+  });
+
+  // POST /api/workspaces/revoke-trust - Revoke verification trust from a workspace
+  fastify.post<{
+    Body: { workspacePath?: string; reason?: string };
+  }>("/api/workspaces/revoke-trust", async (request, reply) => {
+    if (!verifyAuthAndOrigin(request, reply, authToken)) {
+      return;
+    }
+
+    const { workspacePath, reason = "user_revoked" } = request.body ?? {};
+    if (!workspacePath || typeof workspacePath !== "string") {
+      return reply.status(400).send({
+        error: "BadRequest",
+        message: "Field 'workspacePath' is required.",
+      });
+    }
+
+    try {
+      const result = workspaceRegistry.revokeVerificationTrust(workspacePath, reason);
+
+      // Remediation 2: Audit log trust revocation
+      const now = new Date().toISOString();
+      await auditLogger.log({
+        missionId: "system",
+        taskId: "system",
+        agentRole: "reviewer",
+        toolName: "run_approved_verification",
+        operation: "revoke_workspace_trust",
+        workspaceRoot: result.canonicalPath,
+        targetPathOrCommand: workspacePath,
+        approvalDecision: "HUMAN_APPROVED",
+        status: "SUCCESS",
+        outputSummary: JSON.stringify(result),
+        startedAt: now,
+        completedAt: now,
+        durationMs: 0,
+      });
+
+      return reply.status(200).send({
+        status: "REVOKED",
+        ...result,
+      });
+    } catch (err) {
+      if (err instanceof SecurityBoundaryError) {
+        return reply.status(400).send({ error: "SecurityError", message: err.message });
+      }
+      throw err;
+    }
+  });
+
+  // GET /api/workspaces/trust - Query verification trust status
+  fastify.get<{
+    Querystring: { workspacePath?: string };
+  }>("/api/workspaces/trust", async (request, reply) => {
+    if (!verifyAuthAndOrigin(request, reply, authToken)) {
+      return;
+    }
+
+    const { workspacePath } = request.query ?? {};
+    if (workspacePath) {
+      const trusted = workspaceRegistry.isVerificationTrusted(workspacePath);
+      return reply.status(200).send({
+        workspacePath,
+        trusted,
+      });
+    }
+
+    return reply.status(200).send({
+      workspaces: workspaceRegistry.listTrustedWorkspaces(),
+    });
   });
 };

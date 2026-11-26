@@ -120,6 +120,171 @@ export function runDatabaseMigrations(sqlite: DatabaseSync): void {
       PRAGMA user_version = 2;
     `);
   }
+
+  // Migration 3: Workspace Verification Trust (Phase 4.1 Remediation)
+  const checkVersionRow2 = sqlite.prepare("PRAGMA user_version;").get() as Record<string, unknown> | undefined;
+  const versionAfter2 = checkVersionRow2 ? Number(Object.values(checkVersionRow2)[0] ?? 2) : 2;
+
+  if (versionAfter2 < 3) {
+    sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS workspace_trust (
+        canonical_path TEXT PRIMARY KEY,
+        trusted_at TEXT NOT NULL,
+        granted_by TEXT NOT NULL DEFAULT 'human_user',
+        revoked_at TEXT,
+        revocation_reason TEXT
+      );
+
+      PRAGMA user_version = 3;
+    `);
+  }
+
+  // Migration 4: Milestone 4 - Phase 4.2 Conversations, Messages, and Relational Memories
+  const checkVersionRow3 = sqlite.prepare("PRAGMA user_version;").get() as Record<string, unknown> | undefined;
+  const versionAfter3 = checkVersionRow3 ? Number(Object.values(checkVersionRow3)[0] ?? 3) : 3;
+
+  if (versionAfter3 < 4) {
+    sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        intent_category TEXT,
+        intent_data TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS memories (
+        id TEXT PRIMARY KEY,
+        category TEXT NOT NULL,
+        key TEXT NOT NULL,
+        content TEXT NOT NULL,
+        source_type TEXT NOT NULL,
+        source_id TEXT,
+        provenance TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_conversations_updated_at ON conversations(updated_at);
+      CREATE INDEX IF NOT EXISTS idx_conversations_created_at ON conversations(created_at);
+      CREATE INDEX IF NOT EXISTS idx_messages_conversation_id ON messages(conversation_id);
+      CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
+      CREATE INDEX IF NOT EXISTS idx_memories_category ON memories(category);
+      CREATE INDEX IF NOT EXISTS idx_memories_key ON memories(key);
+      CREATE INDEX IF NOT EXISTS idx_memories_created_at ON memories(created_at);
+
+      PRAGMA user_version = 4;
+    `);
+  }
+
+  // Migration 5: Milestone 4 - Phase 4.3 DAG Planning & Task Dependencies
+  const checkVersionRow4 = sqlite.prepare("PRAGMA user_version;").get() as Record<string, unknown> | undefined;
+  const versionAfter4 = checkVersionRow4 ? Number(Object.values(checkVersionRow4)[0] ?? 4) : 4;
+
+  if (versionAfter4 < 5) {
+    // Check missions table columns safely and idempotently
+    const missionsInfo = sqlite.prepare("PRAGMA table_info(missions);").all() as Array<{ name: string }>;
+    const missionCols = new Set(missionsInfo.map((c) => c.name));
+    if (!missionCols.has("summary")) {
+      sqlite.exec("ALTER TABLE missions ADD COLUMN summary TEXT;");
+    }
+
+    // Check tasks table columns safely and idempotently
+    const tasksInfo = sqlite.prepare("PRAGMA table_info(tasks);").all() as Array<{ name: string }>;
+    const taskCols = new Set(tasksInfo.map((c) => c.name));
+    if (!taskCols.has("dependencies")) {
+      sqlite.exec("ALTER TABLE tasks ADD COLUMN dependencies TEXT NOT NULL DEFAULT '[]';");
+    }
+    if (!taskCols.has("expected_output")) {
+      sqlite.exec("ALTER TABLE tasks ADD COLUMN expected_output TEXT;");
+    }
+
+    sqlite.exec("PRAGMA user_version = 5;");
+  }
+
+  // Migration 6: Milestone 4 - Phase 4.4 Controlled Mission Execution
+  const checkVersionRow5 = sqlite.prepare("PRAGMA user_version;").get() as Record<string, unknown> | undefined;
+  const versionAfter5 = checkVersionRow5 ? Number(Object.values(checkVersionRow5)[0] ?? 5) : 5;
+
+  if (versionAfter5 < 6) {
+    sqlite.exec("BEGIN IMMEDIATE TRANSACTION;");
+    try {
+      const taskCols = new Set(
+        (sqlite.prepare("PRAGMA table_info(tasks);").all() as Array<{ name: string }>).map((c) => c.name)
+      );
+      if (!taskCols.has("error_message")) {
+        sqlite.exec("ALTER TABLE tasks ADD COLUMN error_message TEXT;");
+      }
+      if (!taskCols.has("retry_count")) {
+        sqlite.exec("ALTER TABLE tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;");
+      }
+      if (!taskCols.has("current_tool")) {
+        sqlite.exec("ALTER TABLE tasks ADD COLUMN current_tool TEXT;");
+      }
+      if (!taskCols.has("current_approval_id")) {
+        sqlite.exec("ALTER TABLE tasks ADD COLUMN current_approval_id TEXT;");
+      }
+
+      const missionCols = new Set(
+        (sqlite.prepare("PRAGMA table_info(missions);").all() as Array<{ name: string }>).map((c) => c.name)
+      );
+      if (!missionCols.has("failure_reason")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN failure_reason TEXT;");
+      }
+      if (!missionCols.has("cancelled_at")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN cancelled_at TEXT;");
+      }
+      if (!missionCols.has("workspace_root")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN workspace_root TEXT;");
+      }
+      if (!missionCols.has("plan_hash")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN plan_hash TEXT;");
+      }
+      if (!missionCols.has("approved_at")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN approved_at TEXT;");
+      }
+      if (!missionCols.has("approved_by")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN approved_by TEXT;");
+      }
+      if (!missionCols.has("execution_scope")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN execution_scope TEXT;");
+      }
+      if (!missionCols.has("approval_audit_id")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN approval_audit_id TEXT;");
+      }
+
+      // Immutability triggers on audit_logs
+      sqlite.exec(`
+        CREATE TRIGGER IF NOT EXISTS prevent_audit_logs_update
+        BEFORE UPDATE ON audit_logs
+        BEGIN
+          SELECT RAISE(FAIL, 'Security violation: audit_logs records are strictly append-only and cannot be updated.');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS prevent_audit_logs_delete
+        BEFORE DELETE ON audit_logs
+        BEGIN
+          SELECT RAISE(FAIL, 'Security violation: audit_logs records are strictly append-only and cannot be deleted.');
+        END;
+      `);
+
+      // user_version is ONLY updated upon successful execution of all DDL and triggers
+      sqlite.exec("PRAGMA user_version = 6;");
+      sqlite.exec("COMMIT;");
+    } catch (err) {
+      sqlite.exec("ROLLBACK;");
+      throw new Error(`Migration 6 failed and rolled back cleanly: ${(err as Error).message}`);
+    }
+  }
 }
 
 export function initDatabase(dbPath?: string): DatabaseContext {

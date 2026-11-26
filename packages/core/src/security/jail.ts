@@ -1,11 +1,35 @@
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
+import type { DatabaseContext } from "../db/client.js";
 
 export class SecurityBoundaryError extends Error {
   constructor(message: string) {
     super(`[SecurityBoundaryError] ${message}`);
     this.name = "SecurityBoundaryError";
   }
+}
+
+export interface VerificationTrustProof {
+  canonicalWorkspace: string;
+  issuedAt: string;
+  token: string;
+}
+
+let activeTrustVerifier:
+  | ((proof?: VerificationTrustProof, targetWorkspace?: string) => boolean)
+  | null = null;
+
+export function setActiveTrustVerifier(
+  verifier: ((proof?: VerificationTrustProof, targetWorkspace?: string) => boolean) | null
+): void {
+  activeTrustVerifier = verifier;
+}
+
+export function getActiveTrustVerifier():
+  | ((proof?: VerificationTrustProof, targetWorkspace?: string) => boolean)
+  | null {
+  return activeTrustVerifier;
 }
 
 /**
@@ -47,15 +71,53 @@ export function assertNotProtectedPath(
 }
 
 /**
- * WorkspaceRegistry manages approved workspace roots.
+ * WorkspaceRegistry manages approved workspace roots and explicit verification trust.
  * All workspace roots are resolved to their canonical realpaths on registration.
+ *
+ * Workspace registration establishes the boundary for safe read/write operations,
+ * but does NOT automatically authorize arbitrary or package verification execution.
+ * Verification execution requires an explicit, separate user trust grant.
  */
 export class WorkspaceRegistry {
   private approvedRoots = new Set<string>();
+  private trustedRoots = new Map<string, { trustedAt: string; grantedBy: string }>();
+  private hmacSecret = crypto.randomBytes(32);
+  private dbCtx?: DatabaseContext;
 
-  constructor(initialRoots: string[] = []) {
+  constructor(initialRoots: string[] = [], dbCtx?: DatabaseContext) {
+    this.dbCtx = dbCtx;
     for (const root of initialRoots) {
       this.registerRoot(root);
+    }
+    if (this.dbCtx) {
+      this.loadTrustFromDb();
+    }
+    setActiveTrustVerifier((proof, target) => this.verifyTrustProof(proof, target));
+  }
+
+  public setDatabaseContext(dbCtx: DatabaseContext): void {
+    this.dbCtx = dbCtx;
+    this.loadTrustFromDb();
+  }
+
+  public loadTrustFromDb(): void {
+    if (!this.dbCtx) return;
+    try {
+      const rows = this.dbCtx.sqlite
+        .prepare(
+          "SELECT canonical_path, trusted_at, granted_by FROM workspace_trust WHERE revoked_at IS NULL;"
+        )
+        .all() as Array<{ canonical_path: string; trusted_at: string; granted_by: string }>;
+      for (const row of rows) {
+        if (fs.existsSync(row.canonical_path)) {
+          this.trustedRoots.set(row.canonical_path, {
+            trustedAt: row.trusted_at,
+            grantedBy: row.granted_by,
+          });
+        }
+      }
+    } catch {
+      // Table may not exist yet in unmigrated test states
     }
   }
 
@@ -96,6 +158,174 @@ export class WorkspaceRegistry {
 
   public getApprovedRoots(): string[] {
     return Array.from(this.approvedRoots);
+  }
+
+  public isVerificationTrusted(workspacePath: string): boolean {
+    try {
+      const resolved = path.resolve(workspacePath);
+      if (!fs.existsSync(resolved)) return false;
+      const canonical = fs.realpathSync(resolved);
+      if (!this.approvedRoots.has(canonical)) return false;
+      return this.trustedRoots.has(canonical);
+    } catch {
+      return false;
+    }
+  }
+
+  public grantVerificationTrust(
+    workspacePath: string,
+    grantedBy: string = "human_user"
+  ): { canonicalPath: string; trustedAt: string; grantedBy: string } {
+    const canonicalPath = this.registerRoot(workspacePath);
+    const trustedAt = new Date().toISOString();
+    this.trustedRoots.set(canonicalPath, { trustedAt, grantedBy });
+
+    if (this.dbCtx) {
+      this.dbCtx.sqlite
+        .prepare(`
+          INSERT INTO workspace_trust (canonical_path, trusted_at, granted_by, revoked_at, revocation_reason)
+          VALUES (?, ?, ?, NULL, NULL)
+          ON CONFLICT(canonical_path) DO UPDATE SET
+            trusted_at = excluded.trusted_at,
+            granted_by = excluded.granted_by,
+            revoked_at = NULL,
+            revocation_reason = NULL;
+        `)
+        .run(canonicalPath, trustedAt, grantedBy);
+    }
+
+    return { canonicalPath, trustedAt, grantedBy };
+  }
+
+  public revokeVerificationTrust(
+    workspacePath: string,
+    reason: string = "user_revoked"
+  ): { canonicalPath: string; revokedAt: string; reason: string } {
+    if (!workspacePath || typeof workspacePath !== "string" || !workspacePath.trim()) {
+      throw new SecurityBoundaryError("Workspace path cannot be empty.");
+    }
+    const resolved = path.resolve(workspacePath.trim());
+    if (!fs.existsSync(resolved)) {
+      throw new SecurityBoundaryError(`Workspace path does not exist: '${workspacePath}'`);
+    }
+    const canonicalPath = fs.realpathSync(resolved);
+    const revokedAt = new Date().toISOString();
+    this.trustedRoots.delete(canonicalPath);
+
+    if (this.dbCtx) {
+      this.dbCtx.sqlite
+        .prepare(`
+          UPDATE workspace_trust
+          SET revoked_at = ?, revocation_reason = ?
+          WHERE canonical_path = ?;
+        `)
+        .run(revokedAt, reason, canonicalPath);
+    }
+
+    return { canonicalPath, revokedAt, reason };
+  }
+
+  public listTrustedWorkspaces(): Array<{
+    canonicalPath: string;
+    trustedAt: string;
+    grantedBy: string;
+  }> {
+    const list: Array<{ canonicalPath: string; trustedAt: string; grantedBy: string }> = [];
+    for (const [canonicalPath, info] of this.trustedRoots.entries()) {
+      list.push({
+        canonicalPath,
+        trustedAt: info.trustedAt,
+        grantedBy: info.grantedBy,
+      });
+    }
+    return list;
+  }
+
+  public createVerificationTrustProof(workspacePath: string): VerificationTrustProof {
+    const resolved = path.resolve(workspacePath);
+    if (!fs.existsSync(resolved)) {
+      throw new SecurityBoundaryError(`Workspace root does not exist: '${workspacePath}'`);
+    }
+    const canonical = fs.realpathSync(resolved);
+    if (!this.isVerificationTrusted(canonical)) {
+      throw new SecurityBoundaryError(
+        `Workspace '${canonical}' is not trusted for verification execution. Explicit verification trust must be granted.`
+      );
+    }
+    const issuedAt = new Date().toISOString();
+    const token = crypto
+      .createHmac("sha256", this.hmacSecret)
+      .update(`${canonical}:${issuedAt}`)
+      .digest("hex");
+
+    return {
+      canonicalWorkspace: canonical,
+      issuedAt,
+      token,
+    };
+  }
+
+  public verifyTrustProof(
+    proof?: VerificationTrustProof,
+    targetWorkspace?: string
+  ): boolean {
+    // Runtime structural validation: do not rely on TypeScript interface alone
+    if (
+      !proof ||
+      typeof proof !== "object" ||
+      typeof proof.canonicalWorkspace !== "string" ||
+      typeof proof.issuedAt !== "string" ||
+      typeof proof.token !== "string" ||
+      !proof.canonicalWorkspace.trim() ||
+      !proof.issuedAt.trim() ||
+      !proof.token.trim()
+    ) {
+      return false;
+    }
+
+    // Verify timestamp validity and TTL expiration (15 minutes)
+    const issuedTime = new Date(proof.issuedAt).getTime();
+    if (
+      isNaN(issuedTime) ||
+      Date.now() - issuedTime > 15 * 60 * 1000 ||
+      issuedTime > Date.now() + 60 * 1000
+    ) {
+      return false;
+    }
+
+    if (targetWorkspace) {
+      try {
+        const canonicalTarget = fs.realpathSync(path.resolve(targetWorkspace));
+        if (canonicalTarget !== proof.canonicalWorkspace) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+
+    // Workspace must currently possess active, unrevoked verification trust
+    if (!this.isVerificationTrusted(proof.canonicalWorkspace)) {
+      return false;
+    }
+
+    const expectedToken = crypto
+      .createHmac("sha256", this.hmacSecret)
+      .update(`${proof.canonicalWorkspace}:${proof.issuedAt}`)
+      .digest("hex");
+
+    if (proof.token.length !== expectedToken.length) {
+      return false;
+    }
+
+    try {
+      return crypto.timingSafeEqual(
+        Buffer.from(proof.token, "utf-8"),
+        Buffer.from(expectedToken, "utf-8")
+      );
+    } catch {
+      return false;
+    }
   }
 }
 

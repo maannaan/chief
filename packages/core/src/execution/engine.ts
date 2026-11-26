@@ -1,4 +1,12 @@
-import type { AgentRole, ToolName, AuditLogEntry } from "@chief/types";
+import type {
+  AgentRole,
+  ToolName,
+  AuditLogEntry,
+  ExecutionScope,
+  Mission,
+  Task,
+  TaskRetryRequest,
+} from "@chief/types";
 import { PolicyEngine } from "../security/policy.js";
 import {
   assertPathWithinWorkspace,
@@ -7,11 +15,24 @@ import {
   safeListDirectory,
   SecurityBoundaryError,
   type WorkspaceRegistry,
+  type VerificationTrustProof,
 } from "../security/jail.js";
-import { executeControlledCommand, type ProcessExecutionResult } from "../security/process.js";
+import {
+  executeControlledCommand,
+  type ProcessExecutionResult,
+  APPROVED_VERIFICATION_PROFILES,
+  type VerificationProfile,
+} from "../security/process.js";
 import { ApprovalEngine } from "../security/approvals.js";
 import { AuditLogger } from "../security/audit.js";
 import type { MissionManager } from "../mission/manager.js";
+import {
+  SequentialDagScheduler,
+  type ExecuteMissionOptions,
+  ConflictError,
+} from "./scheduler.js";
+
+export { ConflictError, SequentialDagScheduler, type ExecuteMissionOptions };
 
 export interface ToolInvocationContext {
   missionId: string;
@@ -21,6 +42,8 @@ export interface ToolInvocationContext {
   params: Record<string, unknown>;
   workspaceRoot: string;
   approvalId?: string;
+  executionScope?: ExecutionScope;
+  signal?: AbortSignal;
 }
 
 export type ExecutionInvocationResult =
@@ -39,10 +62,75 @@ export type ExecutionInvocationResult =
       error: string;
     };
 
+/**
+ * Enforces execution scope boundaries on tool actions.
+ * Execution scope constrains what tools can do.
+ */
+export function assertToolAllowedInScope(tool: ToolName, scope: ExecutionScope): void {
+  switch (scope) {
+    case "read_only": {
+      const readOnlyTools: Set<ToolName> = new Set([
+        "list_directory",
+        "read_file",
+        "search_files",
+        "inspect_diff",
+      ]);
+      if (!readOnlyTools.has(tool)) {
+        throw new SecurityBoundaryError(
+          `Security violation: Tool '${tool}' is prohibited under executionScope 'read_only'. Only read-only inspection tools are permitted.`
+        );
+      }
+      break;
+    }
+
+    case "workspace_write": {
+      const writeScopeTools: Set<ToolName> = new Set([
+        "list_directory",
+        "read_file",
+        "search_files",
+        "inspect_diff",
+        "write_file",
+      ]);
+      if (!writeScopeTools.has(tool)) {
+        throw new SecurityBoundaryError(
+          `Security violation: Tool '${tool}' is prohibited under executionScope 'workspace_write'. Command execution is not permitted.`
+        );
+      }
+      break;
+    }
+
+    case "verification_only": {
+      const verificationScopeTools: Set<ToolName> = new Set([
+        "list_directory",
+        "read_file",
+        "search_files",
+        "inspect_diff",
+        "run_approved_verification",
+        "execute_approved_command",
+      ]);
+      if (!verificationScopeTools.has(tool)) {
+        throw new SecurityBoundaryError(
+          `Security violation: Tool '${tool}' is prohibited under executionScope 'verification_only'. File modifications are not permitted.`
+        );
+      }
+      break;
+    }
+
+    case "full_execution": {
+      // All approved tools in registry are permitted subject to normal role and approval gates
+      break;
+    }
+
+    default:
+      throw new SecurityBoundaryError(`Invalid executionScope: '${scope}'`);
+  }
+}
+
 export class ExecutionEngine {
   private policyEngine = new PolicyEngine();
   private approvalEngine: ApprovalEngine;
   private auditLogger: AuditLogger;
+  private scheduler: SequentialDagScheduler;
 
   constructor(
     private missionManager: MissionManager,
@@ -50,6 +138,12 @@ export class ExecutionEngine {
   ) {
     this.approvalEngine = new ApprovalEngine(missionManager["dbCtx"]);
     this.auditLogger = new AuditLogger(missionManager["dbCtx"]);
+    this.scheduler = new SequentialDagScheduler(
+      this,
+      missionManager,
+      workspaceRegistry,
+      this.auditLogger
+    );
   }
 
   public getApprovalEngine(): ApprovalEngine {
@@ -60,24 +154,191 @@ export class ExecutionEngine {
     return this.auditLogger;
   }
 
+  public getWorkspaceRegistry(): WorkspaceRegistry {
+    return this.workspaceRegistry;
+  }
+
+  public getScheduler(): SequentialDagScheduler {
+    return this.scheduler;
+  }
+
+  /**
+   * Executes a human-approved mission through the bounded sequential DAG scheduler.
+   */
+  public async executeMission(options: ExecuteMissionOptions): Promise<Mission> {
+    return this.scheduler.executeMission(options);
+  }
+
+  /**
+   * Cancels in-flight mission execution.
+   */
+  public async cancelMission(missionId: string, operatorSubject?: string): Promise<Mission> {
+    return this.scheduler.cancelMission(missionId, operatorSubject);
+  }
+
+  /**
+   * Retries a failed task according to the Phase 4.4 retry contract.
+   */
+  public async retryTask(
+    taskId: string,
+    request: TaskRetryRequest,
+    _operatorSubject?: string
+  ): Promise<Task> {
+    return this.missionManager.retryTask(taskId, request);
+  }
+
+  /**
+   * Reconciles interrupted tasks on server startup.
+   */
+  public async scanAndReconcileInterruptedExecutions(): Promise<{
+    reconciledTasks: number;
+    reconciledMissions: number;
+  }> {
+    return this.scheduler.scanAndReconcileInterruptedExecutions();
+  }
+
   /**
    * Central security gatekeeper for all tool invocations.
    * Enforces:
-   * 1. Workspace approval check
-   * 2. Role permission matrix check
-   * 3. Human approval gate if high/medium risk
-   * 4. Cryptographic approval verification
-   * 5. Sandboxed/Jailed execution
-   * 6. Audit logging
+   * 1. Execution scope boundary
+   * 2. Workspace approval check
+   * 3. Role permission matrix check
+   * 4. Human approval gate if high/medium risk
+   * 5. Cryptographic approval verification
+   * 6. Sandboxed/Jailed execution
+   * 7. Audit logging
    */
   public async invokeTool(context: ToolInvocationContext): Promise<ExecutionInvocationResult> {
-    const { missionId, taskId, role, tool, params, workspaceRoot, approvalId } = context;
+    const {
+      missionId,
+      taskId,
+      role,
+      tool,
+      params,
+      workspaceRoot,
+      approvalId,
+      executionScope,
+      signal,
+    } = context;
     const startTime = Date.now();
     const startedAt = new Date(startTime).toISOString();
+
+    // 0. Execution Scope Enforcement
+    if (executionScope) {
+      assertToolAllowedInScope(tool, executionScope);
+    }
+
+    // 0b. Strict Command Perimeter Pre-Flight Check (before approval gate)
+    if (tool === "execute_approved_command") {
+      const executable = params.executable as string;
+      if (executable !== "git") {
+        const err = `Execution blocked: Tool 'execute_approved_command' only permits read-only 'git' inspection commands. Executable '${executable}' is strictly prohibited.`;
+        await this.auditLogger.log({
+          missionId,
+          taskId,
+          agentRole: role,
+          toolName: tool,
+          operation: `invoke_${tool}`,
+          workspaceRoot,
+          targetPathOrCommand: JSON.stringify(params),
+          approvalDecision: "BLOCKED_POLICY",
+          status: "BLOCKED",
+          blockReason: err,
+          startedAt,
+          completedAt: new Date().toISOString(),
+          durationMs: Date.now() - startTime,
+        });
+        throw new SecurityBoundaryError(err);
+      }
+    }
+
+    if (tool === "run_approved_verification") {
+      let profile: VerificationProfile | undefined;
+      const profileId = params.profileId as string | undefined;
+      if (profileId) {
+        profile = APPROVED_VERIFICATION_PROFILES[profileId];
+        if (!profile) {
+          const err = `Execution blocked: Unrecognized verification profile '${profileId}'. Approved profiles: ${Object.keys(
+            APPROVED_VERIFICATION_PROFILES
+          ).join(", ")}.`;
+          await this.auditLogger.log({
+            missionId,
+            taskId,
+            agentRole: role,
+            toolName: tool,
+            operation: `invoke_${tool}`,
+            workspaceRoot,
+            targetPathOrCommand: JSON.stringify(params),
+            approvalDecision: "BLOCKED_POLICY",
+            status: "BLOCKED",
+            blockReason: err,
+            startedAt,
+            completedAt: new Date().toISOString(),
+            durationMs: Date.now() - startTime,
+          });
+          throw new SecurityBoundaryError(err);
+        }
+      } else {
+        const reqExec = params.executable as string;
+        const reqArgs = (params.args as string[]) ?? [];
+        profile = Object.values(APPROVED_VERIFICATION_PROFILES).find(
+          (p) =>
+            p.executable === reqExec &&
+            p.fixedArgs.length === reqArgs.length &&
+            p.fixedArgs.every((arg, idx) => arg === reqArgs[idx])
+        );
+        if (!profile) {
+          const err = `Execution blocked: Command '${reqExec} ${reqArgs.join(
+            " "
+          )}' does not match any approved server-defined verification profile (${Object.keys(
+            APPROVED_VERIFICATION_PROFILES
+          ).join(", ")}). Generic package-manager execution is prohibited.`;
+          await this.auditLogger.log({
+            missionId,
+            taskId,
+            agentRole: role,
+            toolName: tool,
+            operation: `invoke_${tool}`,
+            workspaceRoot,
+            targetPathOrCommand: JSON.stringify(params),
+            approvalDecision: "BLOCKED_POLICY",
+            status: "BLOCKED",
+            blockReason: err,
+            startedAt,
+            completedAt: new Date().toISOString(),
+            durationMs: Date.now() - startTime,
+          });
+          throw new SecurityBoundaryError(err);
+        }
+      }
+    }
 
     // 1. Verify workspaceRoot is explicitly approved
     if (!this.workspaceRegistry.isApproved(workspaceRoot)) {
       const err = `Workspace '${workspaceRoot}' is not registered or approved.`;
+      await this.auditLogger.log({
+        missionId,
+        taskId,
+        agentRole: role,
+        toolName: tool,
+        operation: `invoke_${tool}`,
+        workspaceRoot,
+        targetPathOrCommand: JSON.stringify(params),
+        approvalDecision: "BLOCKED_POLICY",
+        status: "BLOCKED",
+        blockReason: err,
+        startedAt,
+        completedAt: new Date().toISOString(),
+        durationMs: Date.now() - startTime,
+      });
+      throw new SecurityBoundaryError(err);
+    }
+
+    // Verification executes workspace-controlled code (package scripts) which requires explicit trust
+    const isVerificationAction = tool === "run_approved_verification";
+
+    if (isVerificationAction && !this.workspaceRegistry.isVerificationTrusted(workspaceRoot)) {
+      const err = `Workspace '${workspaceRoot}' is registered but not trusted for verification execution. Explicit verification trust must be granted before running verification.`;
       await this.auditLogger.log({
         missionId,
         taskId,
@@ -105,13 +366,17 @@ export class ExecutionEngine {
 
       if (!approvalId) {
         // Pause execution and create approval request with full context binding (SEC-05)
+        const description = isVerificationAction
+          ? `Action requires approval: ${tool} on ${params.executable ?? "workspace"}. WARNING: Verification executes workspace-controlled code which may access the network or perform side effects.`
+          : `Action requires approval: ${tool} on ${params.path ?? params.executable ?? "workspace"}`;
+
         const approval = await this.approvalEngine.createRequest({
           missionId,
           taskId,
           agentRole: role,
           toolName: tool,
           actionType: tool === "write_file" ? "file_write" : "command_exec",
-          description: `Action requires approval: ${tool} on ${params.path ?? params.executable ?? "workspace"}`,
+          description,
           payload: payloadString,
           workspaceRoot,
           riskLevel: decision.riskLevel,
@@ -203,17 +468,82 @@ export class ExecutionEngine {
           break;
         }
 
-        case "execute_approved_command":
-        case "run_approved_verification": {
+        case "execute_approved_command": {
           const executable = params.executable as string;
+          if (executable !== "git") {
+            throw new SecurityBoundaryError(
+              `Execution blocked: Tool 'execute_approved_command' only permits read-only 'git' inspection commands. Executable '${executable}' is strictly prohibited.`
+            );
+          }
           const args = (params.args as string[]) ?? [];
-          const timeoutMs = typeof params.timeoutMs === "number" ? params.timeoutMs : undefined;
+          const timeoutMs = typeof params.timeoutMs === "number" ? params.timeoutMs : 15000;
 
           const result: ProcessExecutionResult = await executeControlledCommand({
-            executable,
+            executable: "git",
             args,
             workspaceRoot,
             timeoutMs,
+            signal,
+          });
+
+          exitCode = result.exitCode;
+          output = {
+            exitCode: result.exitCode,
+            stdout: result.stdout,
+            stderr: result.stderr,
+          };
+          break;
+        }
+
+        case "run_approved_verification": {
+          // Resolve profile
+          let profile: VerificationProfile | undefined;
+          const profileId = params.profileId as string | undefined;
+          if (profileId) {
+            profile = APPROVED_VERIFICATION_PROFILES[profileId];
+            if (!profile) {
+              throw new SecurityBoundaryError(
+                `Execution blocked: Unrecognized verification profile '${profileId}'. Approved profiles: ${Object.keys(
+                  APPROVED_VERIFICATION_PROFILES
+                ).join(", ")}.`
+              );
+            }
+          } else {
+            // Match against approved profiles by executable and fixed args
+            const reqExec = params.executable as string;
+            const reqArgs = (params.args as string[]) ?? [];
+            profile = Object.values(APPROVED_VERIFICATION_PROFILES).find(
+              (p) =>
+                p.executable === reqExec &&
+                p.fixedArgs.length === reqArgs.length &&
+                p.fixedArgs.every((arg, idx) => arg === reqArgs[idx])
+            );
+            if (!profile) {
+              throw new SecurityBoundaryError(
+                `Execution blocked: Command '${reqExec} ${reqArgs.join(
+                  " "
+                )}' does not match any approved server-defined verification profile (${Object.keys(
+                  APPROVED_VERIFICATION_PROFILES
+                ).join(", ")}). Generic package-manager execution is prohibited.`
+              );
+            }
+          }
+
+          // Strict verification trust assertion
+          if (!this.workspaceRegistry.isVerificationTrusted(workspaceRoot)) {
+            throw new SecurityBoundaryError(
+              `Execution blocked: Workspace '${workspaceRoot}' is registered but not trusted for verification execution. Trust may have been revoked.`
+            );
+          }
+          const trustProof = this.workspaceRegistry.createVerificationTrustProof(workspaceRoot);
+
+          const result: ProcessExecutionResult = await executeControlledCommand({
+            executable: profile.executable,
+            args: [...profile.fixedArgs],
+            workspaceRoot,
+            timeoutMs: profile.maxTimeoutMs,
+            trustProof,
+            signal,
           });
 
           exitCode = result.exitCode;

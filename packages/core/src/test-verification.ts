@@ -268,13 +268,14 @@ async function runVerification() {
     // TEST 14: Fastify HTTP REST Endpoints with Boundary Validation
     // -----------------------------------------------------------------
     process.stdout.write("[TEST 14] Testing Fastify REST input boundaries & validation... ");
-    const { server } = await buildServer({ dbPath: tempDbPath });
+    const { server, authToken } = await buildServer({ dbPath: tempDbPath });
 
     // Payload validation: Title too long (> 255 chars)
     const tooLongTitle = "A".repeat(256);
     const badTitleRes = await server.inject({
       method: "POST",
       url: "/api/missions",
+      headers: { "x-chief-auth": authToken },
       payload: { title: tooLongTitle, objective: "Valid objective" },
     });
     assert.equal(badTitleRes.statusCode, 400);
@@ -283,6 +284,7 @@ async function runVerification() {
     const validPostRes = await server.inject({
       method: "POST",
       url: "/api/missions",
+      headers: { "x-chief-auth": authToken },
       payload: { title: "API Validation Mission", objective: "Testing endpoints" },
     });
     const apiMission = JSON.parse(validPostRes.payload);
@@ -290,6 +292,7 @@ async function runVerification() {
     const badRoleRes = await server.inject({
       method: "POST",
       url: `/api/missions/${apiMission.id}/tasks`,
+      headers: { "x-chief-auth": authToken },
       payload: {
         tasks: [{ title: "Bad Task", description: "Desc", agentRole: "invalid_role" }],
       },
@@ -300,6 +303,7 @@ async function runVerification() {
     const badStatusRes = await server.inject({
       method: "POST",
       url: `/api/missions/${apiMission.id}/status`,
+      headers: { "x-chief-auth": authToken },
       payload: { status: "NON_EXISTENT_STATUS" },
     });
     assert.equal(badStatusRes.statusCode, 400);

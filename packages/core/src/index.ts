@@ -5,11 +5,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { healthRoutes } from "./routes/health.js";
 import { missionRoutes } from "./routes/missions.js";
-import { securityRoutes } from "./routes/security.js";
+import { securityRoutes, verifyAuthAndOrigin } from "./routes/security.js";
+import { conversationRoutes } from "./routes/conversations.js";
+import { memoryRoutes } from "./routes/memories.js";
 import { initDatabase, type DatabaseContext } from "./db/client.js";
 import { MissionManager } from "./mission/manager.js";
 import { WorkspaceRegistry } from "./security/jail.js";
 import { ExecutionEngine } from "./execution/engine.js";
+import { ConversationManager } from "./conversation/manager.js";
+import { MemoryStore } from "./memory/store.js";
+import { IntentAnalyzer } from "./conversation/intent.js";
+import { createLlmProvider, type LlmProvider } from "./llm/index.js";
+import { MissionPlanner } from "./planning/index.js";
 
 // SEC-02: Default host must be strictly 127.0.0.1 (not 0.0.0.0)
 const PORT = Number(process.env.PORT ?? 3001);
@@ -24,8 +31,13 @@ export interface ServerInstance {
   server: ReturnType<typeof Fastify>;
   dbCtx: DatabaseContext;
   missionManager: MissionManager;
+  missionPlanner: MissionPlanner;
   workspaceRegistry: WorkspaceRegistry;
   executionEngine: ExecutionEngine;
+  conversationManager: ConversationManager;
+  memoryStore: MemoryStore;
+  intentAnalyzer: IntentAnalyzer;
+  llmProvider: LlmProvider;
   authToken: string;
 }
 
@@ -33,14 +45,21 @@ export async function buildServer(options?: {
   dbPath?: string;
   workspaceRoots?: string[];
   authToken?: string;
+  llmProvider?: LlmProvider;
 }): Promise<ServerInstance> {
   const dbCtx = initDatabase(options?.dbPath);
   const missionManager = new MissionManager(dbCtx);
 
   const workspaceRegistry = new WorkspaceRegistry(
-    options?.workspaceRoots ?? [process.cwd()]
+    options?.workspaceRoots ?? [process.cwd()],
+    dbCtx
   );
   const executionEngine = new ExecutionEngine(missionManager, workspaceRegistry);
+  const memoryStore = new MemoryStore(dbCtx);
+  const conversationManager = new ConversationManager(dbCtx);
+  const llmProvider = options?.llmProvider ?? createLlmProvider();
+  const intentAnalyzer = new IntentAnalyzer(llmProvider, memoryStore);
+  const missionPlanner = new MissionPlanner(llmProvider);
 
   // SEC-02: Cryptographic local API token bootstrap
   const authToken =
@@ -103,6 +122,26 @@ export async function buildServer(options?: {
     ],
   });
 
+  // SEC-02 & Phase 4.1: Universal Authentication on all non-health, non-bootstrap routes
+  server.addHook("preHandler", async (request, reply) => {
+    // Exempt CORS preflight requests
+    if (request.method === "OPTIONS") {
+      return;
+    }
+
+    const pathUrl = request.url.split("?")[0];
+    // Exempt health check and token bootstrap endpoints
+    if (pathUrl === "/api/health" || pathUrl === "/api/auth/token") {
+      return;
+    }
+
+    // Enforce authentication & Origin validation across every route
+    const isValid = verifyAuthAndOrigin(request, reply, authToken);
+    if (!isValid) {
+      return reply;
+    }
+  });
+
   // SEC-02: Auth Token Bootstrap Endpoint
   server.get("/api/auth/token", async (request, reply) => {
     const origin = request.headers.origin;
@@ -127,10 +166,38 @@ export async function buildServer(options?: {
   });
 
   await server.register(healthRoutes);
-  await server.register(missionRoutes, { missionManager });
+  await server.register(missionRoutes, {
+    missionManager,
+    missionPlanner,
+    workspaceRegistry,
+    executionEngine,
+    authToken,
+  });
   await server.register(securityRoutes, { executionEngine, authToken });
+  await server.register(conversationRoutes, {
+    conversationManager,
+    intentAnalyzer,
+    missionPlanner,
+    missionManager,
+  });
+  await server.register(memoryRoutes, { memoryStore });
 
-  return { server, dbCtx, missionManager, workspaceRegistry, executionEngine, authToken };
+  // Reconcile any interrupted executions from prior crash/shutdown
+  await executionEngine.scanAndReconcileInterruptedExecutions();
+
+  return {
+    server,
+    dbCtx,
+    missionManager,
+    missionPlanner,
+    workspaceRegistry,
+    executionEngine,
+    conversationManager,
+    memoryStore,
+    intentAnalyzer,
+    llmProvider,
+    authToken,
+  };
 }
 
 async function start() {
@@ -152,3 +219,13 @@ const isDirectRun =
 if (isDirectRun) {
   void start();
 }
+
+export * from "./conversation/index.js";
+export * from "./memory/index.js";
+export * from "./llm/index.js";
+export * from "./planning/index.js";
+export * from "./execution/plan-hash.js";
+export * from "./execution/scheduler.js";
+export * from "./execution/engine.js";
+export * from "./security/identity.js";
+

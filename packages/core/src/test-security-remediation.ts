@@ -579,7 +579,7 @@ async function runRemediationSuite() {
     // Now open with initDatabase (must run migrations automatically)
     const upgradedDbCtx = initDatabase(m21DbPath);
     const versionRow = upgradedDbCtx.sqlite.prepare("PRAGMA user_version;").get() as any;
-    assert.equal(versionRow.user_version, 2, "user_version must be upgraded to 2");
+    assert.ok(versionRow.user_version >= 2, "user_version must be upgraded to at least 2");
 
     // Verify existing records were preserved
     const [legacyMission] = upgradedDbCtx.sqlite.prepare("SELECT * FROM missions WHERE id = 'm1';").all() as any[];
@@ -599,7 +599,7 @@ async function runRemediationSuite() {
     upgradedDbCtx.close();
     const reopenedDb = initDatabase(m21DbPath);
     const reopenedVersion = (reopenedDb.sqlite.prepare("PRAGMA user_version;").get() as any).user_version;
-    assert.equal(reopenedVersion, 2, "Idempotent initialization keeps user_version at 2");
+    assert.equal(reopenedVersion, versionRow.user_version, "Idempotent initialization keeps user_version constant");
     reopenedDb.close();
     console.log("PASSED (Migrated from v1 to v2 without data loss)");
 

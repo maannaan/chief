@@ -1,9 +1,33 @@
 import type { FastifyPluginAsync } from "fastify";
-import type { AgentRole, MissionStatus, TaskStatus } from "@chief/types";
-import { MissionManager, InvalidStateTransitionError, EntityNotFoundError } from "../mission/manager.js";
+import type {
+  AgentRole,
+  MissionStatus,
+  TaskStatus,
+  ExecutionScope,
+  TaskRetryRequest,
+  ToolName,
+} from "@chief/types";
+import {
+  MissionManager,
+  InvalidStateTransitionError,
+  EntityNotFoundError,
+} from "../mission/manager.js";
+import { MissionPlanner } from "../planning/planner.js";
+import { validateAndOrderDag, PlanValidationError } from "../planning/dag.js";
+import {
+  SecurityBoundaryError,
+  type WorkspaceRegistry,
+  type VerificationTrustProof,
+} from "../security/jail.js";
+import { resolveOperatorIdentity, loadOrCreateHmacSecret } from "../security/identity.js";
+import type { ExecutionEngine, ConflictError } from "../execution/engine.js";
 
 interface MissionRoutesOptions {
   missionManager: MissionManager;
+  missionPlanner?: MissionPlanner;
+  workspaceRegistry?: WorkspaceRegistry;
+  executionEngine?: ExecutionEngine;
+  authToken?: string;
 }
 
 const ALLOWED_MISSION_STATUSES: MissionStatus[] = [
@@ -30,7 +54,126 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
   fastify,
   options
 ) => {
-  const { missionManager } = options;
+  const { missionManager, missionPlanner } = options;
+
+  // POST /api/missions/plan - Generate a plan for an objective and persist in PLANNING status
+  fastify.post<{
+    Body: { objective?: string; title?: string };
+  }>("/api/missions/plan", async (request, reply) => {
+    if (!missionPlanner) {
+      return reply.status(503).send({
+        error: "ServiceUnavailable",
+        message: "Mission planner is not configured.",
+      });
+    }
+
+    const { objective, title } = request.body ?? {};
+
+    if (!objective || typeof objective !== "string" || !objective.trim()) {
+      return reply.status(400).send({
+        error: "BadRequest",
+        message: "Field 'objective' is required and must not be empty.",
+      });
+    }
+
+    if (objective.trim().length > 5000) {
+      return reply.status(400).send({
+        error: "BadRequest",
+        message: "Field 'objective' cannot exceed 5000 characters.",
+      });
+    }
+
+    if (title !== undefined) {
+      if (typeof title !== "string" || !title.trim()) {
+        return reply.status(400).send({
+          error: "BadRequest",
+          message: "Field 'title' must be a non-empty string when provided.",
+        });
+      }
+      if (title.trim().length > 255) {
+        return reply.status(400).send({
+          error: "BadRequest",
+          message: "Field 'title' cannot exceed 255 characters.",
+        });
+      }
+    }
+
+    try {
+      const planResult = await missionPlanner.planObjective({
+        objective: objective.trim(),
+        title: title?.trim(),
+      });
+
+      const mission = await missionManager.createMissionWithPlan(planResult);
+
+      return reply.status(201).send({
+        mission,
+        plan: planResult,
+        dag: planResult.dag,
+      });
+    } catch (err) {
+      if (err instanceof PlanValidationError) {
+        return reply.status(400).send({
+          error: "PlanValidationError",
+          message: err.message,
+        });
+      }
+      const message = err instanceof Error ? err.message : "Planning failed";
+      return reply.status(500).send({
+        error: "PlanningError",
+        message,
+      });
+    }
+  });
+
+  // GET /api/missions/:id/dag - Retrieve DAG representation and topological ordering for a mission
+  fastify.get<{
+    Params: { id: string };
+  }>("/api/missions/:id/dag", async (request, reply) => {
+    const mission = await missionManager.getMission(request.params.id);
+    if (!mission) {
+      return reply.status(404).send({
+        error: "NotFound",
+        message: `Mission with id '${request.params.id}' was not found.`,
+      });
+    }
+
+    if (mission.tasks.length === 0) {
+      return reply.status(200).send({
+        missionId: mission.id,
+        status: mission.status,
+        nodeCount: 0,
+        edgeCount: 0,
+        topologicalLevels: [],
+        edges: [],
+        tasks: [],
+      });
+    }
+
+    const plannedTasks = mission.tasks.map((t) => ({
+      id: t.id,
+      title: t.title,
+      description: t.description,
+      agentRole: t.agentRole,
+      dependencies: t.dependencies ?? [],
+      expectedOutput: t.expectedOutput ?? "",
+    }));
+
+    try {
+      const dagValidation = validateAndOrderDag(plannedTasks);
+      return reply.status(200).send({
+        missionId: mission.id,
+        status: mission.status,
+        ...dagValidation.dag,
+        tasks: dagValidation.orderedTasks,
+      });
+    } catch (err) {
+      return reply.status(500).send({
+        error: "DagComputationError",
+        message: err instanceof Error ? err.message : "Failed to compute DAG",
+      });
+    }
+  });
 
   // POST /api/missions - Create a new mission
   fastify.post<{
@@ -306,5 +449,305 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
       clearInterval(heartbeatTimer);
       unsubscribe();
     });
+  });
+
+  // POST /api/missions/:id/approve - Explicit human approval of mission plan
+  fastify.post<{
+    Params: { id: string };
+    Body: {
+      workspaceRoot?: string;
+      executionScope?: ExecutionScope;
+      trustProof?: VerificationTrustProof;
+      expectedPlanHash?: string;
+    };
+  }>("/api/missions/:id/approve", async (request, reply) => {
+    const { id: missionId } = request.params;
+    const { workspaceRoot, executionScope, trustProof, expectedPlanHash } = request.body ?? {};
+
+    // 1. Resolve effective raw auth token from request
+    const authHeader = request.headers["x-chief-auth"] ?? request.headers.authorization;
+    const rawAuthToken =
+      typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+        ? authHeader.slice(7).trim()
+        : String(authHeader ?? options.authToken ?? "").trim();
+
+    // 2. Resolve Operator Identity (strictly derives identity; rejects caller-supplied identity headers/body)
+    let operatorIdentity;
+    try {
+      const hmacSecret = loadOrCreateHmacSecret();
+      operatorIdentity = resolveOperatorIdentity(request, rawAuthToken, hmacSecret);
+    } catch (err) {
+      if (err instanceof SecurityBoundaryError) {
+        if (err.message.includes("HTTP 401")) {
+          return reply.status(401).send({ error: "Unauthorized", message: err.message });
+        }
+        if (err.message.includes("HTTP 403")) {
+          return reply.status(403).send({ error: "Forbidden", message: err.message });
+        }
+        return reply.status(400).send({ error: "BadRequest", message: err.message });
+      }
+      throw err;
+    }
+
+    // 3. Validate required request fields
+    if (!workspaceRoot || typeof workspaceRoot !== "string" || !workspaceRoot.trim()) {
+      return reply.status(400).send({
+        error: "BadRequest",
+        message: "Field 'workspaceRoot' is required and must not be empty.",
+      });
+    }
+
+    if (!executionScope || typeof executionScope !== "string") {
+      return reply.status(400).send({
+        error: "BadRequest",
+        message: "Field 'executionScope' is required.",
+      });
+    }
+
+    // Resolve workspaceRegistry from options
+    const registry = options.workspaceRegistry;
+    if (!registry) {
+      return reply.status(500).send({
+        error: "InternalError",
+        message: "Workspace registry is not configured on mission routes.",
+      });
+    }
+
+    try {
+      const approvedMission = await missionManager.approveMissionPlan({
+        missionId,
+        workspaceRoot,
+        executionScope,
+        approvedBy: operatorIdentity.approvedBy,
+        credentialSessionRef: operatorIdentity.credentialSessionRef,
+        workspaceRegistry: registry,
+        trustProof,
+        expectedPlanHash,
+      });
+
+      return reply.status(200).send(approvedMission);
+    } catch (err) {
+      if (err instanceof EntityNotFoundError) {
+        return reply.status(404).send({ error: "NotFound", message: err.message });
+      }
+      if (err instanceof InvalidStateTransitionError) {
+        return reply.status(400).send({ error: "InvalidStateTransition", message: err.message });
+      }
+      if (err instanceof SecurityBoundaryError) {
+        return reply.status(400).send({ error: "SecurityError", message: err.message });
+      }
+      if (err instanceof PlanValidationError) {
+        return reply.status(400).send({ error: "PlanValidationError", message: err.message });
+      }
+      const message = err instanceof Error ? err.message : "Approval failed";
+      return reply.status(400).send({ error: "ApprovalError", message });
+    }
+  });
+
+  // POST /api/missions/:id/execute - Execute a human-approved mission plan
+  fastify.post<{
+    Params: { id: string };
+    Body: {
+      workspaceRoot?: string;
+      taskActions?: Record<string, { tool: ToolName; params: Record<string, unknown> }>;
+    };
+  }>("/api/missions/:id/execute", async (request, reply) => {
+    const authHeader = request.headers["x-chief-auth"] ?? request.headers.authorization;
+    if (!authHeader) {
+      return reply.status(401).send({
+        error: "Unauthorized",
+        message: "Authentication required. Missing 'X-Chief-Auth' or 'Authorization' header.",
+      });
+    }
+
+    const rawToken =
+      typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+        ? authHeader.slice(7).trim()
+        : String(authHeader).trim();
+
+    if (!options.authToken || rawToken !== options.authToken) {
+      return reply.status(401).send({
+        error: "Unauthorized",
+        message: "Invalid authentication credentials.",
+      });
+    }
+
+    const hmacSecret = loadOrCreateHmacSecret();
+    let operatorIdentity;
+    try {
+      operatorIdentity = resolveOperatorIdentity(request, rawToken, hmacSecret);
+    } catch (err: any) {
+      return reply.status(401).send({
+        error: "InvalidIdentity",
+        message: err.message,
+      });
+    }
+
+    const executionEngine = options.executionEngine;
+    if (!executionEngine) {
+      return reply.status(503).send({
+        error: "ServiceUnavailable",
+        message: "Execution engine is not configured on mission routes.",
+      });
+    }
+
+    try {
+      const executed = await executionEngine.executeMission({
+        missionId: request.params.id,
+        workspaceRoot: request.body?.workspaceRoot,
+        operatorSubject: operatorIdentity.approvedBy,
+        credentialSessionRef: operatorIdentity.credentialSessionRef,
+        taskActions: request.body?.taskActions,
+      });
+      return reply.status(200).send(executed);
+    } catch (err) {
+      if (err instanceof EntityNotFoundError) {
+        return reply.status(404).send({ error: "NotFound", message: err.message });
+      }
+      if (err && typeof err === "object" && (err as any).name === "ConflictError") {
+        return reply.status(409).send({ error: "Conflict", message: (err as any).message });
+      }
+      if (err instanceof InvalidStateTransitionError) {
+        return reply.status(400).send({ error: "InvalidStateTransition", message: err.message });
+      }
+      if (err instanceof SecurityBoundaryError) {
+        if (err.message.includes("Audit evidence")) {
+          return reply.status(403).send({ error: "AuditEvidenceMissing", message: err.message });
+        }
+        return reply.status(400).send({ error: "SecurityError", message: err.message });
+      }
+      if (err instanceof PlanValidationError) {
+        return reply.status(400).send({ error: "PlanValidationError", message: err.message });
+      }
+      const message = err instanceof Error ? err.message : "Execution failed";
+      return reply.status(400).send({ error: "ExecutionError", message });
+    }
+  });
+
+  // POST /api/missions/:id/cancel - Cancel in-flight mission execution
+  fastify.post<{
+    Params: { id: string };
+  }>("/api/missions/:id/cancel", async (request, reply) => {
+    const authHeader = request.headers["x-chief-auth"] ?? request.headers.authorization;
+    if (!authHeader) {
+      return reply.status(401).send({
+        error: "Unauthorized",
+        message: "Authentication required. Missing 'X-Chief-Auth' or 'Authorization' header.",
+      });
+    }
+
+    const rawToken =
+      typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+        ? authHeader.slice(7).trim()
+        : String(authHeader).trim();
+
+    if (!options.authToken || rawToken !== options.authToken) {
+      return reply.status(401).send({
+        error: "Unauthorized",
+        message: "Invalid authentication credentials.",
+      });
+    }
+
+    const hmacSecret = loadOrCreateHmacSecret();
+    let operatorIdentity;
+    try {
+      operatorIdentity = resolveOperatorIdentity(request, rawToken, hmacSecret);
+    } catch (err: any) {
+      return reply.status(401).send({
+        error: "InvalidIdentity",
+        message: err.message,
+      });
+    }
+
+    const executionEngine = options.executionEngine;
+    if (!executionEngine) {
+      return reply.status(503).send({
+        error: "ServiceUnavailable",
+        message: "Execution engine is not configured on mission routes.",
+      });
+    }
+
+    try {
+      const cancelled = await executionEngine.cancelMission(
+        request.params.id,
+        operatorIdentity.approvedBy
+      );
+      return reply.status(200).send(cancelled);
+    } catch (err) {
+      if (err instanceof EntityNotFoundError) {
+        return reply.status(404).send({ error: "NotFound", message: err.message });
+      }
+      if (err instanceof InvalidStateTransitionError) {
+        return reply.status(400).send({ error: "InvalidStateTransition", message: err.message });
+      }
+      const message = err instanceof Error ? err.message : "Cancellation failed";
+      return reply.status(400).send({ error: "CancellationError", message });
+    }
+  });
+
+  // POST /api/tasks/:id/retry - Retry a failed task with uncertain outcome acknowledgment
+  fastify.post<{
+    Params: { id: string };
+    Body: TaskRetryRequest;
+  }>("/api/tasks/:id/retry", async (request, reply) => {
+    const authHeader = request.headers["x-chief-auth"] ?? request.headers.authorization;
+    if (!authHeader) {
+      return reply.status(401).send({
+        error: "Unauthorized",
+        message: "Authentication required. Missing 'X-Chief-Auth' or 'Authorization' header.",
+      });
+    }
+
+    const rawToken =
+      typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+        ? authHeader.slice(7).trim()
+        : String(authHeader).trim();
+
+    if (!options.authToken || rawToken !== options.authToken) {
+      return reply.status(401).send({
+        error: "Unauthorized",
+        message: "Invalid authentication credentials.",
+      });
+    }
+
+    const hmacSecret = loadOrCreateHmacSecret();
+    let operatorIdentity;
+    try {
+      operatorIdentity = resolveOperatorIdentity(request, rawToken, hmacSecret);
+    } catch (err: any) {
+      return reply.status(401).send({
+        error: "InvalidIdentity",
+        message: err.message,
+      });
+    }
+
+    const executionEngine = options.executionEngine;
+    if (!executionEngine) {
+      return reply.status(503).send({
+        error: "ServiceUnavailable",
+        message: "Execution engine is not configured on mission routes.",
+      });
+    }
+
+    try {
+      const retried = await executionEngine.retryTask(
+        request.params.id,
+        request.body ?? { confirmed: false },
+        operatorIdentity.approvedBy
+      );
+      return reply.status(200).send(retried);
+    } catch (err) {
+      if (err instanceof EntityNotFoundError) {
+        return reply.status(404).send({ error: "NotFound", message: err.message });
+      }
+      if (err instanceof InvalidStateTransitionError) {
+        return reply.status(400).send({ error: "InvalidStateTransition", message: err.message });
+      }
+      if (err instanceof SecurityBoundaryError) {
+        return reply.status(400).send({ error: "SecurityError", message: err.message });
+      }
+      const message = err instanceof Error ? err.message : "Retry failed";
+      return reply.status(400).send({ error: "RetryError", message });
+    }
   });
 };

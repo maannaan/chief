@@ -1,7 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { assertPathWithinWorkspace, SecurityBoundaryError } from "./jail.js";
+import {
+  assertPathWithinWorkspace,
+  SecurityBoundaryError,
+  type VerificationTrustProof,
+  getActiveTrustVerifier,
+} from "./jail.js";
 
 export class ProcessExecutionError extends Error {
   constructor(
@@ -23,6 +28,7 @@ export interface ProcessExecutionOptions {
   extraEnv?: Record<string, string>;
   maxOutputBytes?: number;
   signal?: AbortSignal;
+  trustProof?: VerificationTrustProof;
 }
 
 export interface ProcessExecutionResult {
@@ -44,6 +50,46 @@ export const APPROVED_EXECUTABLES = new Set([
   "node",
   "tsc",
 ]);
+
+/**
+ * SERVER-DEFINED VERIFICATION PROFILES (Phase 4.1)
+ * Narrows execution capabilities to explicit, server-controlled verification tasks.
+ */
+export interface VerificationProfile {
+  id: string;
+  name: string;
+  executable: string;
+  fixedArgs: string[];
+  maxTimeoutMs: number;
+  expectedZeroExit: boolean;
+}
+
+export const APPROVED_VERIFICATION_PROFILES: Record<string, VerificationProfile> = {
+  test_suite: {
+    id: "test_suite",
+    name: "Run Automated Test Suite",
+    executable: "pnpm",
+    fixedArgs: ["test"],
+    maxTimeoutMs: 60000,
+    expectedZeroExit: true,
+  },
+  typecheck: {
+    id: "typecheck",
+    name: "TypeScript Compilation Check",
+    executable: "tsc",
+    fixedArgs: ["--noEmit"],
+    maxTimeoutMs: 30000,
+    expectedZeroExit: true,
+  },
+  git_diff_check: {
+    id: "git_diff_check",
+    name: "Verify Clean Git Status",
+    executable: "git",
+    fixedArgs: ["diff", "--check"],
+    maxTimeoutMs: 15000,
+    expectedZeroExit: true,
+  },
+};
 
 /**
  * STRICT ENVIRONMENT VARIABLE ALLOWLIST (SEC-09)
@@ -138,6 +184,8 @@ export function validateCommandArguments(
   args: string[],
   canonicalWorkspace: string
 ): void {
+  const normBinary = path.basename(binaryName).replace(/\.(cjs|mjs|js)$/, "");
+
   for (const arg of args) {
     if (typeof arg !== "string") {
       throw new SecurityBoundaryError("Process arguments must be strings.");
@@ -145,7 +193,7 @@ export function validateCommandArguments(
   }
 
   // 1. GIT RESTRICTIONS
-  if (binaryName === "git") {
+  if (normBinary === "git") {
     if (args.length === 0) {
       throw new SecurityBoundaryError("Execution blocked: 'git' requires a valid subcommand.");
     }
@@ -194,7 +242,7 @@ export function validateCommandArguments(
   }
 
   // 2. NODE RESTRICTIONS (SEC-04)
-  if (binaryName === "node") {
+  if (normBinary === "node") {
     for (const arg of args) {
       if (
         arg === "-e" ||
@@ -217,6 +265,10 @@ export function validateCommandArguments(
 
     // Node can only execute approved entrypoint files (e.g. test runner), never arbitrary workspace script files
     const nonFlagArgs = args.filter((a) => !a.startsWith("-"));
+    if (nonFlagArgs.length === 0) {
+      throw new SecurityBoundaryError("Execution blocked: Interactive 'node' shell execution is prohibited.");
+    }
+
     for (const scriptArg of nonFlagArgs) {
       // Must not be an arbitrary workspace script created by agents
       if (
@@ -234,12 +286,16 @@ export function validateCommandArguments(
             `Execution blocked: Execution of arbitrary script file '${scriptArg}' via 'node' is prohibited.`
           );
         }
+      } else {
+        throw new SecurityBoundaryError(
+          `Execution blocked: Generic script execution via 'node ${scriptArg}' is prohibited.`
+        );
       }
     }
   }
 
-  // 3. PNPM & NPM RESTRICTIONS (SEC-04)
-  if (binaryName === "pnpm" || binaryName === "npm") {
+  // 3. PNPM & NPM RESTRICTIONS (SEC-04 & Phase 4.1 Narrowing)
+  if (normBinary === "pnpm" || normBinary === "npm") {
     const FORBIDDEN_COMMANDS = new Set([
       "exec",
       "dlx",
@@ -258,10 +314,18 @@ export function validateCommandArguments(
         );
       }
     }
+
+    // Phase 4.1: Unrestricted generic commands blocked; only verification profiles allowed
+    const isVerificationCommand = args.length > 0 && (args[0] === "test" || args[0].startsWith("test"));
+    if (!isVerificationCommand) {
+      throw new SecurityBoundaryError(
+        `Execution blocked: Generic execution of '${binaryName}' is prohibited. Only server-defined verification profiles ('${binaryName} test') are permitted.`
+      );
+    }
   }
 
   // 4. TSC RESTRICTIONS
-  if (binaryName === "tsc") {
+  if (normBinary === "tsc") {
     for (const arg of args) {
       if (arg.startsWith("-p") || arg.startsWith("--project")) {
         // Ensure path argument does not escape workspace
@@ -352,6 +416,45 @@ export async function executeControlledCommand(
 
   // 3. Strict argument validation (SEC-04)
   validateCommandArguments(binaryName, args, canonicalCwd);
+
+  // Verification Trust Enforcement (Phase 4.1 Remediation)
+  // Verification commands execute workspace-controlled package scripts and require explicit trust proof
+  const normBinary = path.basename(targetExecutable).replace(/\.(cjs|mjs|js)$/, "");
+  const isPnpmOrNpm =
+    normBinary === "pnpm" ||
+    normBinary === "npm" ||
+    executable.trim() === "pnpm" ||
+    executable.trim() === "npm";
+
+  if (isPnpmOrNpm) {
+    if (!options.trustProof) {
+      throw new SecurityBoundaryError(
+        `Execution blocked: Verification command '${executable.trim()}' requires explicit verification trust proof.`
+      );
+    }
+
+    // SEC-41: Reject any caller-supplied verifier callback attempt (anti-tamper)
+    if ("trustVerifier" in (options as unknown as Record<string, unknown>)) {
+      throw new SecurityBoundaryError(
+        "Execution blocked: Supplying custom trustVerifier is strictly prohibited."
+      );
+    }
+
+    // Only use CHIEF's authoritative verification trust validator
+    const authoritativeVerifier = getActiveTrustVerifier();
+    if (!authoritativeVerifier) {
+      throw new SecurityBoundaryError(
+        "Execution blocked: No authoritative verification trust verifier is registered in the system."
+      );
+    }
+
+    const isValid = authoritativeVerifier(options.trustProof, canonicalCwd);
+    if (!isValid) {
+      throw new SecurityBoundaryError(
+        `Execution blocked: Verification trust proof is invalid, forged, or revoked for workspace '${canonicalCwd}'.`
+      );
+    }
+  }
 
   // 4. Clean environment allowlist (SEC-09)
   const sanitizedEnv = {

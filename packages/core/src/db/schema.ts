@@ -4,11 +4,20 @@ export const missions = sqliteTable("missions", {
   id: text("id").primaryKey(),
   title: text("title").notNull(),
   objective: text("objective").notNull(),
+  summary: text("summary"),
   status: text("status", {
     enum: ["DRAFT", "PLANNING", "EXECUTING", "WAITING_APPROVAL", "COMPLETED", "FAILED"],
   }).notNull().default("DRAFT"),
   createdAt: text("created_at").notNull(),
   completedAt: text("completed_at"),
+  failureReason: text("failure_reason"),
+  cancelledAt: text("cancelled_at"),
+  workspaceRoot: text("workspace_root"),
+  planHash: text("plan_hash"),
+  approvedAt: text("approved_at"),
+  approvedBy: text("approved_by"),
+  executionScope: text("execution_scope"),
+  approvalAuditId: text("approval_audit_id"),
 });
 
 export const tasks = sqliteTable("tasks", {
@@ -25,7 +34,13 @@ export const tasks = sqliteTable("tasks", {
     enum: ["PENDING", "IN_PROGRESS", "WAITING_APPROVAL", "VERIFYING", "DONE", "FAILED"],
   }).notNull().default("PENDING"),
   sequenceOrder: integer("sequence_order").notNull().default(0),
+  dependencies: text("dependencies").notNull().default("[]"),
+  expectedOutput: text("expected_output"),
   outputSummary: text("output_summary"),
+  errorMessage: text("error_message"),
+  retryCount: integer("retry_count").notNull().default(0),
+  currentTool: text("current_tool"),
+  currentApprovalId: text("current_approval_id"),
   createdAt: text("created_at").notNull(),
   completedAt: text("completed_at"),
 }, (table) => [
@@ -99,3 +114,65 @@ export const auditLogs = sqliteTable("audit_logs", {
   index("idx_audit_mission_id").on(table.missionId),
   index("idx_audit_task_id").on(table.taskId),
 ]);
+
+export const workspaceTrust = sqliteTable("workspace_trust", {
+  canonicalPath: text("canonical_path").primaryKey(),
+  trustedAt: text("trusted_at").notNull(),
+  grantedBy: text("granted_by").notNull().default("human_user"),
+  revokedAt: text("revoked_at"),
+  revocationReason: text("revocation_reason"),
+});
+
+export const conversations = sqliteTable(
+  "conversations",
+  {
+    id: text("id").primaryKey(),
+    title: text("title").notNull(),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [
+    index("idx_conversations_updated_at").on(table.updatedAt),
+    index("idx_conversations_created_at").on(table.createdAt),
+  ]
+);
+
+export const messages = sqliteTable(
+  "messages",
+  {
+    id: text("id").primaryKey(),
+    conversationId: text("conversation_id")
+      .notNull()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    role: text("role", { enum: ["user", "assistant", "system"] }).notNull(),
+    content: text("content").notNull(),
+    intentCategory: text("intent_category"),
+    intentData: text("intent_data"),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [
+    index("idx_messages_conversation_id").on(table.conversationId),
+    index("idx_messages_created_at").on(table.createdAt),
+  ]
+);
+
+export const memories = sqliteTable(
+  "memories",
+  {
+    id: text("id").primaryKey(),
+    category: text("category").notNull(),
+    key: text("key").notNull(),
+    content: text("content").notNull(),
+    sourceType: text("source_type").notNull(),
+    sourceId: text("source_id"),
+    provenance: text("provenance").notNull(),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [
+    index("idx_memories_category").on(table.category),
+    index("idx_memories_key").on(table.key),
+    index("idx_memories_created_at").on(table.createdAt),
+  ]
+);
+
