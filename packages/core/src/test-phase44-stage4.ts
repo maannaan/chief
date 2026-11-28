@@ -697,7 +697,7 @@ async function runPhase44Stage4Tests() {
     const mpDir = fs.mkdtempSync(path.join(os.tmpdir(), "chief-hmac-mp-"));
     const secretPath = path.join(mpDir, ".chief_hmac_secret");
     const thisFileDir = path.dirname(fileURLToPath(import.meta.url));
-    const tsxBin = path.resolve(thisFileDir, "../node_modules/.bin/tsx");
+    const tsxLoader = import.meta.resolve("tsx");
     const identityModuleUrl = new URL("./security/identity.js", import.meta.url).href;
 
     const childScript = `
@@ -708,11 +708,15 @@ async function runPhase44Stage4Tests() {
 
     const runChild = () =>
       new Promise<string>((resolve, reject) => {
-        const child = spawn(tsxBin, ["--input-type=module", "-e", childScript], {
-          cwd: path.resolve(thisFileDir, ".."),
-          env: { ...process.env, NODE_ENV: "test" },
-          stdio: ["ignore", "pipe", "pipe"],
-        });
+        const child = spawn(
+          process.execPath,
+          ["--import", tsxLoader, "--input-type=module", "-e", childScript],
+          {
+            cwd: path.resolve(thisFileDir, ".."),
+            env: { ...process.env, NODE_ENV: "test" },
+            stdio: ["ignore", "pipe", "pipe"],
+          }
+        );
         let stdout = "";
         let stderr = "";
         child.stdout.on("data", (d) => (stdout += d.toString()));
@@ -1228,6 +1232,75 @@ async function runPhase44Stage4Tests() {
     } finally {
       await standaloneServer.close();
       if (prevAuthMode !== undefined) process.env.CHIEF_AUTH_MODE = prevAuthMode; else delete process.env.CHIEF_AUTH_MODE;
+      process.env.NODE_ENV = prevNodeEnv || "test";
+    }
+  });
+
+  await runTest("Isolated dataDir prevents buildServer from writing to real or cwd data paths", async () => {
+    const prevAuthMode = process.env.CHIEF_AUTH_MODE;
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevCwd = process.cwd();
+    delete process.env.CHIEF_AUTH_MODE;
+    process.env.NODE_ENV = "test";
+
+    const thisFileDir = path.dirname(fileURLToPath(import.meta.url));
+    const realDataDir = path.resolve(thisFileDir, "../data");
+    const trackedRealFiles = [".chief_auth_token", ".chief_hmac_secret", "chief.db"].map((name) => {
+      const fullPath = path.join(realDataDir, name);
+      if (!fs.existsSync(fullPath)) return { fullPath, exists: false, mtimeMs: 0, size: 0 };
+      const st = fs.statSync(fullPath);
+      return { fullPath, exists: true, mtimeMs: st.mtimeMs, size: st.size };
+    });
+
+    const isoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "chief-data-isolation-"));
+    const fakeCwd = path.join(isoRoot, "fake-cwd");
+    const isolatedDataDir = path.join(isoRoot, "isolated-data");
+    const isolatedDbPath = path.join(isolatedDataDir, "isolated.db");
+    fs.mkdirSync(fakeCwd, { recursive: true });
+
+    let isoServer: Awaited<ReturnType<typeof buildServer>> | null = null;
+    try {
+      process.chdir(fakeCwd);
+      isoServer = await buildServer({
+        dbPath: isolatedDbPath,
+        dataDir: isolatedDataDir,
+        workspaceRoots: [fakeCwd],
+        llmProvider: new MockLlmProvider(),
+      });
+
+      assert.strictEqual(
+        fs.existsSync(path.join(fakeCwd, "data")),
+        false,
+        "buildServer with dataDir must not create cwd/data"
+      );
+      assert.strictEqual(
+        fs.existsSync(path.join(isolatedDataDir, ".chief_auth_token")),
+        true,
+        "Isolated dataDir must contain test .chief_auth_token"
+      );
+      assert.strictEqual(
+        fs.existsSync(path.join(isolatedDataDir, ".chief_hmac_secret")),
+        true,
+        "Isolated dataDir must contain test .chief_hmac_secret"
+      );
+
+      for (const before of trackedRealFiles) {
+        if (!before.exists) {
+          assert.strictEqual(fs.existsSync(before.fullPath), false);
+        } else {
+          const after = fs.statSync(before.fullPath);
+          assert.strictEqual(after.mtimeMs, before.mtimeMs, `Real file mtime changed: ${before.fullPath}`);
+          assert.strictEqual(after.size, before.size, `Real file size changed: ${before.fullPath}`);
+        }
+      }
+    } finally {
+      process.chdir(prevCwd);
+      if (isoServer) {
+        await isoServer.server.close();
+      }
+      fs.rmSync(isoRoot, { recursive: true, force: true });
+      if (prevAuthMode !== undefined) process.env.CHIEF_AUTH_MODE = prevAuthMode;
+      else delete process.env.CHIEF_AUTH_MODE;
       process.env.NODE_ENV = prevNodeEnv || "test";
     }
   });

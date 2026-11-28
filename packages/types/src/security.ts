@@ -1,4 +1,93 @@
-import type { AgentRole } from "./mission.js";
+import type {
+  AgentRole,
+  DagMetadata,
+  ExecutionScope,
+  Mission,
+  MissionPlan,
+  MissionStatus,
+  PlannedTask,
+} from "./mission.js";
+
+export type AuthMode = "static" | "idp";
+
+export type AuthBootstrapResponse =
+  | {
+      authMode: "static";
+      token: string;
+    }
+  | {
+      authMode: "idp";
+      tokenBootstrapAvailable: false;
+      message: string;
+    };
+
+export interface VerificationTrustProof {
+  canonicalWorkspace: string;
+  issuedAt: string;
+  token: string;
+}
+
+export interface MissionApprovalPayload {
+  workspaceRoot: string;
+  executionScope: ExecutionScope;
+  trustProof?: VerificationTrustProof;
+  expectedPlanHash?: string;
+}
+
+export interface MissionExecutePayload {
+  workspaceRoot?: string;
+  taskActions?: Record<string, { tool: ToolName; params: Record<string, unknown> }>;
+}
+
+export interface MissionDagResponse extends DagMetadata {
+  missionId: string;
+  status: MissionStatus;
+  tasks: PlannedTask[];
+}
+
+export interface MissionPlanResponse {
+  mission: Mission;
+  plan: MissionPlan;
+  dag: DagMetadata;
+}
+
+export interface WorkspaceTrustGrantRequest {
+  workspacePath: string;
+  grantedBy?: string;
+  confirmed: boolean;
+}
+
+export interface WorkspaceTrustRevokeRequest {
+  workspacePath: string;
+  reason?: string;
+}
+
+export interface TrustedWorkspaceEntry {
+  canonicalPath: string;
+  trustedAt: string;
+  grantedBy: string;
+}
+
+export interface WorkspaceTrustGrantResponse extends TrustedWorkspaceEntry {
+  status: "TRUSTED";
+  warning: string;
+}
+
+export interface WorkspaceTrustRevokeResponse {
+  status: "REVOKED";
+  canonicalPath: string;
+  revokedAt: string;
+  reason: string;
+}
+
+export interface WorkspaceTrustListResponse {
+  workspaces: TrustedWorkspaceEntry[];
+}
+
+export interface WorkspaceTrustCheckResponse {
+  workspacePath: string;
+  trusted: boolean;
+}
 
 export type RiskLevel = "LOW" | "MEDIUM" | "HIGH";
 
