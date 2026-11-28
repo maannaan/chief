@@ -42,6 +42,7 @@ export interface MissionExecutePayload {
 export interface MissionDagResponse extends DagMetadata {
   missionId: string;
   status: MissionStatus;
+  planHash: string | null;
   tasks: PlannedTask[];
 }
 
@@ -49,6 +50,7 @@ export interface MissionPlanResponse {
   mission: Mission;
   plan: MissionPlan;
   dag: DagMetadata;
+  planHash: string | null;
 }
 
 export interface WorkspaceTrustGrantRequest {

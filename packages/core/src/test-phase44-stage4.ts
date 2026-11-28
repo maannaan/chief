@@ -1305,6 +1305,54 @@ async function runPhase44Stage4Tests() {
     }
   });
 
+  await runTest("GET /api/missions/:id/dag returns live planHash accepted by approve expectedPlanHash", async () => {
+    const aliceToken = await createToken("alice_operator");
+    const mission = await createPlanningMission("DAG PlanHash Roundtrip Mission");
+
+    const beforeMission = await missionManager.getMission(mission.id);
+    assert.strictEqual(beforeMission?.planHash, undefined, "Pre-approval mission.planHash must stay unset");
+    assert.strictEqual(beforeMission?.approvedAt, undefined, "Pre-approval mission.approvedAt must stay unset");
+
+    const dagRes = await server.inject({
+      method: "GET",
+      url: `/api/missions/${mission.id}/dag`,
+      headers: { authorization: `Bearer ${aliceToken}` },
+    });
+    assert.strictEqual(dagRes.statusCode, 200);
+    const dagBody = dagRes.json();
+    assert.ok(typeof dagBody.planHash === "string" && /^[0-9a-f]{64}$/.test(dagBody.planHash));
+
+    // Stale expectedPlanHash must fail with HTTP 400
+    const staleApproveRes = await server.inject({
+      method: "POST",
+      url: `/api/missions/${mission.id}/approve`,
+      headers: { authorization: `Bearer ${aliceToken}`, "content-type": "application/json" },
+      payload: {
+        workspaceRoot,
+        executionScope: "read_only",
+        expectedPlanHash: "0".repeat(64),
+      },
+    });
+    assert.strictEqual(staleApproveRes.statusCode, 400);
+    assert.ok(staleApproveRes.json().message.includes("Plan hash mismatch"));
+
+    // Matching dagBody.planHash succeeds with HTTP 200
+    const approveRes = await server.inject({
+      method: "POST",
+      url: `/api/missions/${mission.id}/approve`,
+      headers: { authorization: `Bearer ${aliceToken}`, "content-type": "application/json" },
+      payload: {
+        workspaceRoot,
+        executionScope: "read_only",
+        expectedPlanHash: dagBody.planHash,
+      },
+    });
+    assert.strictEqual(approveRes.statusCode, 200);
+    const approvedMission = approveRes.json();
+    assert.strictEqual(approvedMission.planHash, dagBody.planHash);
+    assert.strictEqual(approvedMission.approvedBy, "idp:alice_operator");
+  });
+
   await server.close();
   fs.rmSync(tempDir, { recursive: true, force: true });
 

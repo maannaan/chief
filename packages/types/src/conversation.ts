@@ -1,3 +1,5 @@
+import type { DagMetadata, Mission, MissionPlan } from "./mission.js";
+
 export type IntentCategory =
   | "CONVERSATION"
   | "CLARIFICATION_REQUIRED"
@@ -46,4 +48,7 @@ export interface SendMessageResponse {
   userMessage: Message;
   assistantMessage: Message;
   intent: IntentAnalysisResult;
+  mission?: Mission;
+  plan?: MissionPlan;
+  dag?: DagMetadata;
 }

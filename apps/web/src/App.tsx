@@ -1,35 +1,106 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import type {
   HealthStatusResponse,
   Mission,
-  AgentRole,
+  MissionApprovalPayload,
+  MissionDagResponse,
   ApprovalRequest,
   Conversation,
   ConversationWithMessages,
   MemoryItem,
   MemoryCategory,
+  TrustedWorkspaceEntry,
+  WorkspaceTrustCheckResponse,
+  ChiefServerEvent,
 } from "@chief/types";
+import { ChiefApiClient } from "./api/client";
+import { useChiefSession } from "./hooks/useChiefSession";
+import { AuthBanner } from "./components/AuthBanner";
+import { WorkspaceTrustPanel } from "./components/WorkspaceTrustPanel";
+import { MissionDagView } from "./components/MissionDagView";
+import { PlanApprovalCard } from "./components/PlanApprovalCard";
+import { isPlannedMission, createLatestRequestGuard, resolveDagForMission, resolveEffectiveMission } from "./state/missionControl";
+import { getCredentialSessionKey, shouldClearAuthenticatedData } from "./state/session";
 
 type ConnectionState = "checking" | "connected" | "disconnected";
+
+function getStatusBadgeClass(status: string): string {
+  switch (status) {
+    case "EXECUTING":
+    case "COMPLETED":
+    case "DONE":
+    case "APPROVED":
+      return "status-badge connected";
+    case "FAILED":
+    case "REJECTED":
+    case "EXPIRED":
+      return "status-badge disconnected";
+    default:
+      return "status-badge checking";
+  }
+}
+
+function getIntentBadgeStyle(category?: string) {
+  switch (category) {
+    case "MISSION_OBJECTIVE":
+      return {
+        background: "rgba(16, 185, 129, 0.2)",
+        color: "var(--accent-green)",
+        border: "1px solid var(--accent-green)",
+      };
+    case "CLARIFICATION_REQUIRED":
+      return {
+        background: "rgba(245, 158, 11, 0.2)",
+        color: "var(--accent-amber)",
+        border: "1px solid var(--accent-amber)",
+      };
+    case "CONTROL_COMMAND":
+      return {
+        background: "rgba(168, 85, 247, 0.2)",
+        color: "#a855f7",
+        border: "1px solid #a855f7",
+      };
+    case "CONVERSATION":
+    default:
+      return {
+        background: "rgba(6, 182, 212, 0.2)",
+        color: "var(--accent-cyan)",
+        border: "1px solid var(--accent-cyan)",
+      };
+  }
+}
 
 export default function App() {
   const [connectionState, setConnectionState] = useState<ConnectionState>("checking");
   const [healthData, setHealthData] = useState<HealthStatusResponse | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [healthError, setHealthError] = useState<string | null>(null);
   const [lastChecked, setLastChecked] = useState<string>("");
 
-  // Missions state
+  // Missions & DAG state
   const [missions, setMissions] = useState<Mission[]>([]);
-  const [newTitle, setNewTitle] = useState("");
-  const [newObjective, setNewObjective] = useState("");
-  const [isCreating, setIsCreating] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [selectedMissionId, setSelectedMissionId] = useState<string | null>(null);
+  const [selectedDag, setSelectedDag] = useState<MissionDagResponse | null>(null);
+  const [isLoadingDag, setIsLoadingDag] = useState(false);
+  const [dagError, setDagError] = useState<string | null>(null);
 
-  // Milestone 3: Approvals state & local session authentication
+  const [planTitle, setPlanTitle] = useState("");
+  const [planObjective, setPlanObjective] = useState("");
+  const [isPlanning, setIsPlanning] = useState(false);
+  const [missionError, setMissionError] = useState<string | null>(null);
+  const [isApprovingPlan, setIsApprovingPlan] = useState(false);
+
+  // Workspace Trust state
+  const [trustedWorkspaces, setTrustedWorkspaces] = useState<TrustedWorkspaceEntry[]>([]);
+  const [approvalWorkspaceRoot, setApprovalWorkspaceRoot] = useState("");
+  const [trustCheckResult, setTrustCheckResult] = useState<WorkspaceTrustCheckResponse | null>(null);
+  const [trustWarning, setTrustWarning] = useState<string | null>(null);
+  const [trustError, setTrustError] = useState<string | null>(null);
+  const [isUpdatingTrust, setIsUpdatingTrust] = useState(false);
+
+  // Approvals state (Milestone 3 runtime approvals)
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
-  const [authToken, setAuthToken] = useState<string | null>(null);
 
-  // Milestone 4 - Phase 4.2: Conversations & Relational Memory State
+  // Conversations & Memories state (Phase 4.2)
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [activeConversation, setActiveConversation] = useState<ConversationWithMessages | null>(null);
@@ -37,7 +108,6 @@ export default function App() {
   const [isSendingMessage, setIsSendingMessage] = useState(false);
   const [conversationError, setConversationError] = useState<string | null>(null);
 
-  // Memories State
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [showMemorySection, setShowMemorySection] = useState(false);
   const [newMemCategory, setNewMemCategory] = useState<MemoryCategory>("preference");
@@ -46,200 +116,274 @@ export default function App() {
   const [isAddingMemory, setIsAddingMemory] = useState(false);
   const [memoryError, setMemoryError] = useState<string | null>(null);
 
-  const getAuthHeaders = useCallback((): Record<string, string> => {
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (authToken) {
-      headers["X-Chief-Auth"] = authToken;
-    }
-    return headers;
-  }, [authToken]);
+  const sseRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dagGuardRef = useRef(createLatestRequestGuard());
+  const effectiveMissionIdRef = useRef<string | null>(null);
+  const activeConversationIdRef = useRef<string | null>(null);
+  const lastCredentialKeyRef = useRef<string | null>(null);
 
-  const fetchAuthToken = useCallback(async () => {
-    try {
-      let res: Response;
-      try {
-        res = await fetch("/api/auth/token");
-      } catch {
-        res = await fetch("http://localhost:3001/api/auth/token");
-      }
-      if (res.ok) {
-        const data = await res.json();
-        setAuthToken(data.token);
-      }
-    } catch {
-      // Handled silently
+  const effectiveMission = resolveEffectiveMission(missions, selectedMissionId);
+  const effectiveMissionId = effectiveMission?.id ?? null;
+  effectiveMissionIdRef.current = effectiveMissionId;
+  activeConversationIdRef.current = activeConversationId;
+
+  const clientRef = useRef<ChiefApiClient | null>(null);
+  const handleErrorRef = useRef<(err: unknown) => string>(() => "");
+
+  const clearAuthenticatedData = useCallback(() => {
+    if (sseRefreshTimerRef.current !== null) {
+      clearTimeout(sseRefreshTimerRef.current);
+      sseRefreshTimerRef.current = null;
     }
+    dagGuardRef.current.invalidate();
+    setMissions([]);
+    setSelectedMissionId(null);
+    setSelectedDag(null);
+    setIsLoadingDag(false);
+    setDagError(null);
+    setMissionError(null);
+    setApprovals([]);
+    setTrustedWorkspaces([]);
+    setApprovalWorkspaceRoot("");
+    setTrustCheckResult(null);
+    setTrustWarning(null);
+    setTrustError(null);
+    setConversations([]);
+    setActiveConversationId(null);
+    setActiveConversation(null);
+    setConversationError(null);
+    setMemories([]);
+    setMemoryError(null);
+  }, []);
+
+  const loadMissions = useCallback(async () => {
+    const api = clientRef.current;
+    if (!api || !api.getAuth()) return;
+    try {
+      const data = await api.listMissions();
+      setMissions(data);
+      const resolved = resolveEffectiveMission(data, effectiveMissionIdRef.current);
+      const nextId = resolved?.id ?? null;
+      if (nextId !== effectiveMissionIdRef.current) {
+        setSelectedMissionId(nextId);
+      }
+    } catch (err) {
+      setMissionError(handleErrorRef.current(err));
+    }
+  }, []);
+
+  const loadMissionDag = useCallback(async (missionId: string) => {
+    const api = clientRef.current;
+    if (!api || !api.getAuth()) return;
+    const seq = dagGuardRef.current.next();
+    setIsLoadingDag(true);
+    setDagError(null);
+    try {
+      const dag = await api.getMissionDag(missionId);
+      if (!dagGuardRef.current.isCurrent(seq) || effectiveMissionIdRef.current !== missionId) {
+        return;
+      }
+      setSelectedDag(dag);
+    } catch (err) {
+      if (!dagGuardRef.current.isCurrent(seq) || effectiveMissionIdRef.current !== missionId) {
+        return;
+      }
+      setDagError(handleErrorRef.current(err));
+    } finally {
+      if (dagGuardRef.current.isCurrent(seq) && effectiveMissionIdRef.current === missionId) {
+        setIsLoadingDag(false);
+      }
+    }
+  }, []);
+
+  const loadApprovals = useCallback(async () => {
+    const api = clientRef.current;
+    if (!api || !api.getAuth()) return;
+    try {
+      const data = await api.listApprovals();
+      setApprovals(data);
+    } catch (err) {
+      handleErrorRef.current(err);
+    }
+  }, []);
+
+  const loadTrustedWorkspaces = useCallback(async () => {
+    const api = clientRef.current;
+    if (!api || !api.getAuth()) return;
+    try {
+      const res = await api.listTrustedWorkspaces();
+      setTrustedWorkspaces(res.workspaces);
+      setTrustError(null);
+    } catch (err) {
+      setTrustError(handleErrorRef.current(err));
+    }
+  }, []);
+
+  const handleServerEvent = useCallback(
+    (_event: ChiefServerEvent) => {
+      if (sseRefreshTimerRef.current !== null) {
+        clearTimeout(sseRefreshTimerRef.current);
+      }
+      sseRefreshTimerRef.current = setTimeout(() => {
+        sseRefreshTimerRef.current = null;
+        void loadMissions();
+        void loadApprovals();
+        if (effectiveMissionIdRef.current) {
+          void loadMissionDag(effectiveMissionIdRef.current);
+        }
+      }, 150);
+    },
+    [loadMissions, loadApprovals, loadMissionDag]
+  );
+
+  const {
+    client,
+    session,
+    bootstrap,
+    setIdpToken,
+    clearSessionToken,
+    handleApiError,
+    reconnectSse,
+  } = useChiefSession({ onServerEvent: handleServerEvent });
+
+  clientRef.current = client;
+  handleErrorRef.current = handleApiError;
+
+  useEffect(() => {
+    return () => {
+      if (sseRefreshTimerRef.current !== null) {
+        clearTimeout(sseRefreshTimerRef.current);
+      }
+    };
   }, []);
 
   const checkHealth = useCallback(async () => {
     try {
-      let res: Response;
-      try {
-        res = await fetch("/api/health");
-      } catch {
-        res = await fetch("http://localhost:3001/api/health");
-      }
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}: ${res.statusText}`);
-      }
-      const data: HealthStatusResponse = await res.json();
+      const data = await client.getHealth();
       setHealthData(data);
       setConnectionState("connected");
-      setErrorMessage(null);
+      setHealthError(null);
     } catch (err: unknown) {
       setConnectionState("disconnected");
       setHealthData(null);
-      if (err instanceof Error) {
-        setErrorMessage(err.message);
-      } else {
-        setErrorMessage("Unable to connect to Fastify backend on http://localhost:3001/api/health");
-      }
+      setHealthError(
+        err instanceof Error
+          ? err.message
+          : "Unable to connect to Fastify backend on http://localhost:3001/api/health"
+      );
     } finally {
       setLastChecked(new Date().toLocaleTimeString());
     }
-  }, []);
+  }, [client]);
 
-  const loadMissions = useCallback(async () => {
-    try {
-      let res: Response;
-      try {
-        res = await fetch("/api/missions", { headers: getAuthHeaders() });
-      } catch {
-        res = await fetch("http://localhost:3001/api/missions", { headers: getAuthHeaders() });
-      }
-      if (res.ok) {
-        const data: Mission[] = await res.json();
-        setMissions(data);
-      }
-    } catch {
-      // Handled silently
-    }
-  }, [getAuthHeaders]);
-
-  const loadApprovals = useCallback(async () => {
-    try {
-      let res: Response;
-      try {
-        res = await fetch("/api/approvals", { headers: getAuthHeaders() });
-      } catch {
-        res = await fetch("http://localhost:3001/api/approvals", { headers: getAuthHeaders() });
-      }
-      if (res.ok) {
-        const data: ApprovalRequest[] = await res.json();
-        setApprovals(data);
-      }
-    } catch {
-      // Handled silently
-    }
-  }, [getAuthHeaders]);
-
-  // Phase 4.2: Load Conversations
   const loadConversations = useCallback(async () => {
+    if (!client.getAuth()) return;
     try {
-      let res: Response;
-      try {
-        res = await fetch("/api/conversations", { headers: getAuthHeaders() });
-      } catch {
-        res = await fetch("http://localhost:3001/api/conversations", { headers: getAuthHeaders() });
+      const data = await client.listConversations();
+      setConversations(data);
+      if (data.length > 0 && !activeConversationIdRef.current) {
+        setActiveConversationId(data[0].id);
       }
-      if (res.ok) {
-        const data: Conversation[] = await res.json();
-        setConversations(data);
-        if (data.length > 0 && !activeConversationId) {
-          setActiveConversationId(data[0].id);
-        }
-      }
-    } catch {
-      // Handled silently
+    } catch (err) {
+      handleApiError(err);
     }
-  }, [getAuthHeaders, activeConversationId]);
+  }, [client, handleApiError]);
 
-  // Phase 4.2: Load Single Conversation Details
   const loadActiveConversation = useCallback(
     async (id: string) => {
+      if (!client.getAuth()) return;
       try {
-        let res: Response;
-        try {
-          res = await fetch(`/api/conversations/${id}`, { headers: getAuthHeaders() });
-        } catch {
-          res = await fetch(`http://localhost:3001/api/conversations/${id}`, {
-            headers: getAuthHeaders(),
-          });
-        }
-        if (res.ok) {
-          const data: ConversationWithMessages = await res.json();
-          setActiveConversation(data);
-        }
-      } catch {
-        // Handled silently
+        const data = await client.getConversation(id);
+        setActiveConversation(data);
+      } catch (err) {
+        handleApiError(err);
       }
     },
-    [getAuthHeaders]
+    [client, handleApiError]
   );
 
-  // Phase 4.2: Load Memories
   const loadMemories = useCallback(async () => {
+    if (!client.getAuth()) return;
     try {
-      let res: Response;
-      try {
-        res = await fetch("/api/memories", { headers: getAuthHeaders() });
-      } catch {
-        res = await fetch("http://localhost:3001/api/memories", { headers: getAuthHeaders() });
-      }
-      if (res.ok) {
-        const data: MemoryItem[] = await res.json();
-        setMemories(data);
-      }
-    } catch {
-      // Handled silently
+      const data = await client.listMemories();
+      setMemories(data);
+    } catch (err) {
+      handleApiError(err);
     }
-  }, [getAuthHeaders]);
+  }, [client, handleApiError]);
 
+  // Lightweight unauthenticated health poll (backend reachability only)
   useEffect(() => {
-    void fetchAuthToken();
     void checkHealth();
+    const interval = setInterval(() => {
+      void checkHealth();
+    }, 10000);
+    return () => clearInterval(interval);
+  }, [checkHealth]);
+
+  const credentialKey = getCredentialSessionKey(session.credentials);
+
+  // Clear authenticated data on logout / 401 / 403 / token switch; load fresh data on new active session
+  useEffect(() => {
+    if (shouldClearAuthenticatedData(session.authStatus, lastCredentialKeyRef.current, credentialKey)) {
+      clearAuthenticatedData();
+    }
+
+    if (session.authStatus !== "authenticated" || !credentialKey) {
+      lastCredentialKeyRef.current = null;
+      return;
+    }
+
+    lastCredentialKeyRef.current = credentialKey;
+
     void loadMissions();
     void loadApprovals();
     void loadConversations();
     void loadMemories();
-    const interval = setInterval(() => {
-      void checkHealth();
-      void loadMissions();
-      void loadApprovals();
-    }, 4000);
-    return () => clearInterval(interval);
-  }, [fetchAuthToken, checkHealth, loadMissions, loadApprovals, loadConversations, loadMemories]);
+    void loadTrustedWorkspaces();
+  }, [
+    session.authStatus,
+    credentialKey,
+    clearAuthenticatedData,
+    loadMissions,
+    loadApprovals,
+    loadConversations,
+    loadMemories,
+    loadTrustedWorkspaces,
+  ]);
 
   useEffect(() => {
-    if (activeConversationId) {
+    if (activeConversationId && session.authStatus === "authenticated") {
       void loadActiveConversation(activeConversationId);
-    } else {
+    } else if (!activeConversationId) {
       setActiveConversation(null);
     }
-  }, [activeConversationId, loadActiveConversation]);
+  }, [activeConversationId, session.authStatus, loadActiveConversation]);
 
-  // Create Conversation Handler
+  // Immediately clear stale DAG when active mission changes, then load DAG for effectiveMissionId
+  useEffect(() => {
+    dagGuardRef.current.invalidate();
+    setSelectedDag(null);
+    setDagError(null);
+    if (effectiveMissionId && session.authStatus === "authenticated") {
+      void loadMissionDag(effectiveMissionId);
+    } else {
+      setIsLoadingDag(false);
+    }
+  }, [effectiveMissionId, session.authStatus, loadMissionDag]);
+
+  // Conversation handlers
   const handleCreateConversation = async () => {
     setConversationError(null);
     try {
-      const res = await fetch("/api/conversations", {
-        method: "POST",
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ title: `Conversation #${conversations.length + 1}` }),
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.message ?? "Failed to create conversation");
-      }
-      const newConv: Conversation = await res.json();
+      const newConv = await client.createConversation(`Conversation #${conversations.length + 1}`);
       setConversations((prev) => [newConv, ...prev]);
       setActiveConversationId(newConv.id);
     } catch (err) {
-      setConversationError(err instanceof Error ? err.message : String(err));
+      setConversationError(handleApiError(err));
     }
   };
 
-  // Send Message Handler
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!messageInput.trim() || isSendingMessage) return;
@@ -249,39 +393,24 @@ export default function App() {
     setConversationError(null);
 
     try {
-      // Auto-create conversation if none selected
       if (!targetConvId) {
-        const convRes = await fetch("/api/conversations", {
-          method: "POST",
-          headers: getAuthHeaders(),
-          body: JSON.stringify({ title: "New Conversation" }),
-        });
-        if (!convRes.ok) {
-          throw new Error("Could not initialize conversation thread");
-        }
-        const createdConv: Conversation = await convRes.json();
+        const createdConv = await client.createConversation("New Conversation");
         targetConvId = createdConv.id;
         setConversations((prev) => [createdConv, ...prev]);
         setActiveConversationId(createdConv.id);
       }
 
-      const res = await fetch(`/api/conversations/${targetConvId}/messages`, {
-        method: "POST",
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ content: messageInput.trim() }),
-      });
-
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.message ?? "Failed to send message");
-      }
-
+      const response = await client.sendMessage(targetConvId, messageInput.trim());
       setMessageInput("");
       await loadActiveConversation(targetConvId);
       await loadConversations();
       await loadMissions();
+
+      if (response.mission) {
+        setSelectedMissionId(response.mission.id);
+      }
     } catch (err) {
-      setConversationError(err instanceof Error ? err.message : String(err));
+      setConversationError(handleApiError(err));
       if (targetConvId) {
         void loadActiveConversation(targetConvId);
       }
@@ -290,7 +419,7 @@ export default function App() {
     }
   };
 
-  // Memory Handlers
+  // Memory handlers
   const handleAddMemory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newMemKey.trim() || !newMemContent.trim() || isAddingMemory) return;
@@ -298,28 +427,18 @@ export default function App() {
     setIsAddingMemory(true);
     setMemoryError(null);
     try {
-      const res = await fetch("/api/memories", {
-        method: "POST",
-        headers: getAuthHeaders(),
-        body: JSON.stringify({
-          category: newMemCategory,
-          key: newMemKey.trim(),
-          content: newMemContent.trim(),
-          sourceType: "explicit_user",
-          provenance: "Added explicitly via CHIEF Web UI",
-        }),
+      await client.createMemory({
+        category: newMemCategory,
+        key: newMemKey.trim(),
+        content: newMemContent.trim(),
+        sourceType: "explicit_user",
+        provenance: "Added explicitly via CHIEF Web UI",
       });
-
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.message ?? "Failed to add memory");
-      }
-
       setNewMemKey("");
       setNewMemContent("");
       await loadMemories();
     } catch (err) {
-      setMemoryError(err instanceof Error ? err.message : String(err));
+      setMemoryError(handleApiError(err));
     } finally {
       setIsAddingMemory(false);
     }
@@ -328,184 +447,161 @@ export default function App() {
   const handleDeleteMemory = async (id: string) => {
     setMemoryError(null);
     try {
-      const res = await fetch(`/api/memories/${id}`, {
-        method: "DELETE",
-        headers: getAuthHeaders(),
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.message ?? "Failed to delete memory");
-      }
+      await client.deleteMemory(id);
       await loadMemories();
     } catch (err) {
-      setMemoryError(err instanceof Error ? err.message : String(err));
+      setMemoryError(handleApiError(err));
     }
   };
 
-  const handleCreateMission = async (e: React.FormEvent) => {
+  // Mission planning (Stage 5.2 primary flow)
+  const handlePlanMission = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTitle.trim() || !newObjective.trim()) return;
+    if (!planObjective.trim() || isPlanning) return;
 
-    setIsCreating(true);
-    setActionError(null);
+    setIsPlanning(true);
+    setMissionError(null);
     try {
-      const res = await fetch("/api/missions", {
-        method: "POST",
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ title: newTitle.trim(), objective: newObjective.trim() }),
+      const res = await client.planMission({
+        objective: planObjective.trim(),
+        title: planTitle.trim() || undefined,
       });
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.message ?? "Failed to create mission");
-      }
-      setNewTitle("");
-      setNewObjective("");
+      setPlanTitle("");
+      setPlanObjective("");
       await loadMissions();
+      setSelectedMissionId(res.mission.id);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setMissionError(handleApiError(err));
     } finally {
-      setIsCreating(false);
+      setIsPlanning(false);
     }
   };
 
-  const handleAddSampleTasks = async (missionId: string) => {
-    setActionError(null);
+  // Workspace trust handlers
+  const handleCheckWorkspaceTrust = async (
+    workspacePath: string
+  ): Promise<WorkspaceTrustCheckResponse> => {
+    setTrustError(null);
     try {
-      const sampleTasks: Array<{ title: string; description: string; agentRole: AgentRole }> = [
-        {
-          title: "Explore Workspace",
-          description: "Analyze project dependencies and code layout",
-          agentRole: "researcher",
-        },
-        {
-          title: "Implement Feature",
-          description: "Generate and test implementation changes",
-          agentRole: "engineer",
-        },
-        {
-          title: "Verify Quality",
-          description: "Run automated test suites and verify exit codes",
-          agentRole: "reviewer",
-        },
-      ];
-
-      const res = await fetch(`/api/missions/${missionId}/tasks`, {
-        method: "POST",
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ tasks: sampleTasks }),
-      });
-
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.message ?? "Failed to add tasks");
-      }
-      await loadMissions();
+      const result = await client.checkWorkspaceTrust(workspacePath);
+      setTrustCheckResult(result);
+      return result;
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      const message = handleApiError(err);
+      throw new Error(message);
     }
   };
 
-  const handleTransitionMission = async (missionId: string, targetStatus: string) => {
-    setActionError(null);
+  const handleGrantWorkspaceTrust = async (input: {
+    workspacePath: string;
+    confirmed: boolean;
+  }): Promise<boolean> => {
+    setIsUpdatingTrust(true);
+    setTrustError(null);
+    setTrustWarning(null);
     try {
-      const res = await fetch(`/api/missions/${missionId}/status`, {
-        method: "POST",
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ status: targetStatus }),
-      });
-
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.message ?? "Transition rejected");
-      }
-      await loadMissions();
+      const res = await client.grantWorkspaceTrust(input);
+      setTrustWarning(res.warning);
+      setTrustCheckResult({ workspacePath: res.canonicalPath, trusted: true });
+      setApprovalWorkspaceRoot(res.canonicalPath);
+      await loadTrustedWorkspaces();
+      return true;
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setTrustError(handleApiError(err));
+      return false;
+    } finally {
+      setIsUpdatingTrust(false);
     }
   };
 
+  const handleRevokeWorkspaceTrust = async (input: {
+    workspacePath: string;
+    reason?: string;
+  }) => {
+    setIsUpdatingTrust(true);
+    setTrustError(null);
+    try {
+      const res = await client.revokeWorkspaceTrust(input);
+      await loadTrustedWorkspaces();
+
+      // Revalidate any displayed trust-check result against the server so canonical/relative variants never go stale
+      const pathToRecheck = trustCheckResult?.workspacePath ?? approvalWorkspaceRoot.trim();
+      if (pathToRecheck) {
+        if (pathToRecheck === res.canonicalPath || pathToRecheck === input.workspacePath) {
+          setTrustCheckResult({ workspacePath: pathToRecheck, trusted: false });
+        } else {
+          try {
+            const refreshed = await client.checkWorkspaceTrust(pathToRecheck);
+            setTrustCheckResult(refreshed);
+          } catch {
+            setTrustCheckResult(null);
+          }
+        }
+      }
+    } catch (err) {
+      setTrustError(handleApiError(err));
+    } finally {
+      setIsUpdatingTrust(false);
+    }
+  };
+
+  // Controlled Plan Approval
+  const handleApprovePlan = async (missionId: string, payload: MissionApprovalPayload) => {
+    setIsApprovingPlan(true);
+    setMissionError(null);
+    try {
+      await client.approveMission(missionId, payload);
+      await loadMissions();
+      await loadMissionDag(missionId);
+    } catch (err) {
+      handleApiError(err);
+      throw err;
+    } finally {
+      setIsApprovingPlan(false);
+    }
+  };
+
+  // Pending Security Approval Response
   const handleRespondApproval = async (approvalId: string, decision: "APPROVED" | "REJECTED") => {
-    setActionError(null);
+    setMissionError(null);
     try {
-      let res: Response;
-      try {
-        res = await fetch(`/api/approvals/${approvalId}/respond`, {
-          method: "POST",
-          headers: getAuthHeaders(),
-          body: JSON.stringify({ decision }),
-        });
-      } catch {
-        res = await fetch(`http://localhost:3001/api/approvals/${approvalId}/respond`, {
-          method: "POST",
-          headers: getAuthHeaders(),
-          body: JSON.stringify({ decision }),
-        });
-      }
-
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.message ?? "Approval response failed");
-      }
+      await client.respondApproval(approvalId, { decision });
       await loadApprovals();
       await loadMissions();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setMissionError(handleApiError(err));
     }
   };
 
-  const getStatusColor = (status: string) => {
-    switch (status) {
-      case "DRAFT":
-      case "PLANNING":
-        return "status-badge checking";
-      case "EXECUTING":
-      case "COMPLETED":
-      case "DONE":
-      case "APPROVED":
-        return "status-badge connected";
-      case "FAILED":
-      case "REJECTED":
-      case "EXPIRED":
-        return "status-badge disconnected";
-      case "WAITING_APPROVAL":
-        return "status-badge checking";
-      default:
-        return "status-badge checking";
-    }
-  };
-
-  const getIntentBadgeStyle = (category?: string) => {
-    switch (category) {
-      case "MISSION_OBJECTIVE":
-        return { background: "rgba(16, 185, 129, 0.2)", color: "var(--accent-green)", border: "1px solid var(--accent-green)" };
-      case "CLARIFICATION_REQUIRED":
-        return { background: "rgba(245, 158, 11, 0.2)", color: "var(--accent-amber)", border: "1px solid var(--accent-amber)" };
-      case "CONTROL_COMMAND":
-        return { background: "rgba(168, 85, 247, 0.2)", color: "#a855f7", border: "1px solid #a855f7" };
-      case "CONVERSATION":
-      default:
-        return { background: "rgba(6, 182, 212, 0.2)", color: "var(--accent-cyan)", border: "1px solid var(--accent-cyan)" };
-    }
-  };
+  const selectedMission = effectiveMission;
 
   return (
     <div className="container">
       <header className="header">
         <div className="title-group">
           <h1>
-            CHIEF <span className="logo-badge">v0.4.2</span>
+            CHIEF <span className="logo-badge">v0.4.4</span>
           </h1>
-          <p className="subtitle">Personal Autonomous Intelligence Platform — Milestone 4: Conversational Intelligence</p>
+          <p className="subtitle">
+            Personal Autonomous Intelligence Platform — Stage 5.2: Mission Deck, DAG Review &amp;
+            Plan Approval
+          </p>
         </div>
         <div style={{ display: "flex", gap: "0.5rem" }}>
           <button
             className="btn"
             onClick={() => {
               void checkHealth();
-              void loadMissions();
-              void loadApprovals();
-              void loadConversations();
-              void loadMemories();
+              if (session.authStatus === "authenticated") {
+                void loadMissions();
+                void loadApprovals();
+                void loadConversations();
+                void loadMemories();
+                void loadTrustedWorkspaces();
+                if (selectedMission?.id) {
+                  void loadMissionDag(selectedMission.id);
+                }
+              }
             }}
           >
             Refresh
@@ -513,10 +609,19 @@ export default function App() {
         </div>
       </header>
 
+      {/* Operator Auth & Authenticated SSE Transport */}
+      <AuthBanner
+        session={session}
+        onRetryBootstrap={() => void bootstrap()}
+        onSetIdpToken={setIdpToken}
+        onClearToken={() => clearSessionToken("In-memory Bearer token cleared.")}
+        onReconnectSse={reconnectSse}
+      />
+
       {/* Backend & Security Status Card */}
       <section className="card">
         <div className="card-title">
-          <span>Platform Health & Security Perimeter</span>
+          <span>Platform Health &amp; Security Perimeter</span>
           <div
             className={
               connectionState === "connected"
@@ -526,7 +631,7 @@ export default function App() {
                 : "status-badge checking"
             }
           >
-            <span className="pulse-dot"></span>
+            <span className="pulse-dot" />
             {connectionState === "connected"
               ? "Connected & Active"
               : connectionState === "disconnected"
@@ -542,12 +647,12 @@ export default function App() {
               <div className="meta-value">Active (Symlink Safe)</div>
             </div>
             <div className="meta-item">
-              <div className="meta-label">Pending Approvals</div>
-              <div className="meta-value">{approvals.length} Pending</div>
+              <div className="meta-label">Trusted Workspaces</div>
+              <div className="meta-value">{trustedWorkspaces.length} Trusted</div>
             </div>
             <div className="meta-item">
-              <div className="meta-label">Intent Triage</div>
-              <div className="meta-value">Structured Output Active</div>
+              <div className="meta-label">Pending Approvals</div>
+              <div className="meta-value">{approvals.length} Pending</div>
             </div>
             <div className="meta-item">
               <div className="meta-label">Relational Memories</div>
@@ -562,17 +667,221 @@ export default function App() {
 
         {connectionState === "disconnected" && (
           <p style={{ color: "var(--accent-red)", fontSize: "0.9rem", marginTop: "0.5rem" }}>
-            {errorMessage ?? "Cannot connect to Fastify backend on port 3001."}
+            {healthError ?? "Cannot connect to Fastify backend on port 3001."}
           </p>
         )}
       </section>
 
-      {/* Milestone 4 - Phase 4.2: Conversational Intelligence & Intent Triage Card */}
+      {/* Workspace Trust Management Panel */}
+      <WorkspaceTrustPanel
+        trustedWorkspaces={trustedWorkspaces}
+        isLoading={isUpdatingTrust}
+        error={trustError}
+        checkResult={trustCheckResult}
+        warningMessage={trustWarning}
+        onRefresh={() => void loadTrustedWorkspaces()}
+        onCheckTrust={handleCheckWorkspaceTrust}
+        onGrantTrust={handleGrantWorkspaceTrust}
+        onRevokeTrust={handleRevokeWorkspaceTrust}
+        onSelectForApproval={(p) => {
+          setApprovalWorkspaceRoot(p);
+          void handleCheckWorkspaceTrust(p).catch((err) => {
+            setTrustError(err instanceof Error ? err.message : String(err));
+          });
+        }}
+      />
+
+      {/* Mission Deck: Plan Generation, DAG Inspector & Controlled Approval */}
       <section className="card">
         <div className="card-title">
-          <span>Conversational Intelligence & Intent Triage</span>
+          <span>Mission Deck &amp; Plan Approval ({missions.length})</span>
+        </div>
+
+        {missionError && (
+          <div className="alert-box error" style={{ marginBottom: "1rem" }}>
+            <strong>Mission Deck Error:</strong> {missionError}
+          </div>
+        )}
+
+        {/* Primary Plan Mission Form */}
+        <form
+          onSubmit={handlePlanMission}
+          style={{ display: "flex", flexDirection: "column", gap: "0.75rem", marginBottom: "1.25rem" }}
+        >
+          <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap" }}>
+            <input
+              type="text"
+              placeholder="Optional Plan Title (e.g. Audit Security Config)"
+              value={planTitle}
+              onChange={(e) => setPlanTitle(e.target.value)}
+              className="input-field"
+              style={{ flex: 1, minWidth: "200px" }}
+            />
+            <input
+              type="text"
+              placeholder="Mission Objective (generates a verified DAG plan for approval)"
+              value={planObjective}
+              onChange={(e) => setPlanObjective(e.target.value)}
+              className="input-field"
+              style={{ flex: 2, minWidth: "280px" }}
+              required
+            />
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={isPlanning || session.authStatus !== "authenticated"}
+            >
+              {isPlanning ? "Planning..." : "+ Generate Plan"}
+            </button>
+          </div>
+        </form>
+
+        {/* Mission Selector Strip */}
+        {missions.length === 0 ? (
+          <p style={{ color: "var(--text-muted)", fontSize: "0.9rem", fontStyle: "italic" }}>
+            No missions yet. Generate a structured plan above or request one via Conversation.
+          </p>
+        ) : (
+          <>
+            <div
+              style={{
+                display: "flex",
+                gap: "0.5rem",
+                overflowX: "auto",
+                paddingBottom: "0.75rem",
+                marginBottom: "1rem",
+                borderBottom: "1px solid var(--border-color)",
+              }}
+            >
+              {missions.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setSelectedMissionId(m.id)}
+                  className="btn"
+                  style={{
+                    background: selectedMission?.id === m.id ? "var(--bg-card)" : "transparent",
+                    borderColor:
+                      selectedMission?.id === m.id ? "var(--accent-cyan)" : "var(--border-color)",
+                    whiteSpace: "nowrap",
+                    fontSize: "0.82rem",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "0.45rem",
+                  }}
+                >
+                  <span>{m.title}</span>
+                  <span
+                    className={getStatusBadgeClass(m.status)}
+                    style={{ fontSize: "0.68rem", padding: "0.1rem 0.4rem" }}
+                  >
+                    {m.status}
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            {selectedMission && (
+              <div
+                style={{
+                  background: "var(--bg-primary)",
+                  border: "1px solid var(--border-color)",
+                  borderRadius: "8px",
+                  padding: "1rem",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "flex-start",
+                    flexWrap: "wrap",
+                    gap: "0.5rem",
+                  }}
+                >
+                  <div>
+                    <h3 style={{ fontSize: "1.1rem", fontWeight: 600 }}>{selectedMission.title}</h3>
+                    <p style={{ color: "var(--text-muted)", fontSize: "0.85rem", marginTop: "0.2rem" }}>
+                      {selectedMission.objective}
+                    </p>
+                    {selectedMission.summary && (
+                      <p
+                        style={{
+                          color: "var(--accent-cyan)",
+                          fontSize: "0.8rem",
+                          marginTop: "0.25rem",
+                          fontStyle: "italic",
+                        }}
+                      >
+                        Strategy: {selectedMission.summary}
+                      </p>
+                    )}
+                    <span
+                      style={{
+                        fontSize: "0.75rem",
+                        color: "var(--accent-cyan)",
+                        fontFamily: "monospace",
+                      }}
+                    >
+                      ID: {selectedMission.id}
+                    </span>
+                  </div>
+                  <span className={getStatusBadgeClass(selectedMission.status)}>
+                    {selectedMission.status}
+                  </span>
+                </div>
+
+                {isPlannedMission(selectedMission) ? (
+                  <>
+                    <MissionDagView
+                      mission={selectedMission}
+                      dag={resolveDagForMission(selectedMission, selectedDag)}
+                      isLoading={isLoadingDag}
+                      error={dagError}
+                      onRefreshDag={() => void loadMissionDag(selectedMission.id)}
+                    />
+                    <PlanApprovalCard
+                      key={selectedMission.id}
+                      mission={selectedMission}
+                      dag={resolveDagForMission(selectedMission, selectedDag)}
+                      workspaceRoot={approvalWorkspaceRoot}
+                      onWorkspaceRootChange={setApprovalWorkspaceRoot}
+                      trustStatus={trustCheckResult}
+                      isApproving={isApprovingPlan}
+                      onCheckWorkspaceTrust={handleCheckWorkspaceTrust}
+                      onApprovePlan={handleApprovePlan}
+                    />
+                  </>
+                ) : (
+                  <p
+                    style={{
+                      marginTop: "0.75rem",
+                      fontSize: "0.82rem",
+                      color: "var(--text-muted)",
+                      fontStyle: "italic",
+                    }}
+                  >
+                    Legacy unplanned DRAFT mission ({selectedMission.tasks.length} tasks). Use
+                    Generate Plan above to create a DAG-verified mission for approval.
+                  </p>
+                )}
+              </div>
+            )}
+          </>
+        )}
+      </section>
+
+      {/* Conversational Intelligence & Intent Triage Card */}
+      <section className="card">
+        <div className="card-title">
+          <span>Conversational Intelligence &amp; Intent Triage</span>
           <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
-            <button className="btn" style={{ fontSize: "0.8rem", padding: "0.3rem 0.6rem" }} onClick={handleCreateConversation}>
+            <button
+              className="btn"
+              style={{ fontSize: "0.8rem", padding: "0.3rem 0.6rem" }}
+              onClick={handleCreateConversation}
+              disabled={session.authStatus !== "authenticated"}
+            >
               + New Conversation
             </button>
             <button
@@ -585,9 +894,17 @@ export default function App() {
           </div>
         </div>
 
-        {/* Conversation Thread Selector */}
         {conversations.length > 0 && (
-          <div style={{ display: "flex", gap: "0.5rem", overflowX: "auto", paddingBottom: "0.75rem", marginBottom: "1rem", borderBottom: "1px solid var(--border-color)" }}>
+          <div
+            style={{
+              display: "flex",
+              gap: "0.5rem",
+              overflowX: "auto",
+              paddingBottom: "0.75rem",
+              marginBottom: "1rem",
+              borderBottom: "1px solid var(--border-color)",
+            }}
+          >
             {conversations.map((c) => (
               <button
                 key={c.id}
@@ -595,7 +912,8 @@ export default function App() {
                 className="btn"
                 style={{
                   background: activeConversationId === c.id ? "var(--bg-card)" : "transparent",
-                  borderColor: activeConversationId === c.id ? "var(--accent-cyan)" : "var(--border-color)",
+                  borderColor:
+                    activeConversationId === c.id ? "var(--accent-cyan)" : "var(--border-color)",
                   color: activeConversationId === c.id ? "var(--text-main)" : "var(--text-muted)",
                   whiteSpace: "nowrap",
                   fontSize: "0.8rem",
@@ -609,20 +927,19 @@ export default function App() {
         )}
 
         {conversationError && (
-          <div style={{ backgroundColor: "rgba(239, 68, 68, 0.15)", border: "1px solid var(--accent-red)", padding: "0.75rem", borderRadius: "8px", marginBottom: "1rem", color: "var(--accent-red)", fontSize: "0.85rem" }}>
+          <div className="alert-box error" style={{ marginBottom: "1rem" }}>
             <strong>Conversation Error:</strong> {conversationError}
           </div>
         )}
 
-        {/* Message History Display */}
         <div
           style={{
             background: "var(--bg-primary)",
             border: "1px solid var(--border-color)",
             borderRadius: "8px",
             padding: "1rem",
-            minHeight: "260px",
-            maxHeight: "420px",
+            minHeight: "240px",
+            maxHeight: "400px",
             overflowY: "auto",
             display: "flex",
             flexDirection: "column",
@@ -630,9 +947,18 @@ export default function App() {
             marginBottom: "1rem",
           }}
         >
-          {(!activeConversation || activeConversation.messages.length === 0) ? (
-            <div style={{ color: "var(--text-muted)", fontSize: "0.85rem", fontStyle: "italic", textAlign: "center", margin: "auto" }}>
-              No messages in this conversation yet. Send a message below to engage CHIEF's intent triage engine.
+          {!activeConversation || activeConversation.messages.length === 0 ? (
+            <div
+              style={{
+                color: "var(--text-muted)",
+                fontSize: "0.85rem",
+                fontStyle: "italic",
+                textAlign: "center",
+                margin: "auto",
+              }}
+            >
+              No messages in this conversation yet. Send a message below to engage CHIEF&apos;s
+              intent triage engine.
             </div>
           ) : (
             activeConversation.messages.map((m) => (
@@ -645,8 +971,21 @@ export default function App() {
                   maxWidth: "85%",
                 }}
               >
-                <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.25rem" }}>
-                  <span style={{ fontSize: "0.75rem", fontWeight: 700, color: m.role === "user" ? "var(--accent-cyan)" : "var(--accent-green)" }}>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "0.5rem",
+                    marginBottom: "0.25rem",
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: "0.75rem",
+                      fontWeight: 700,
+                      color: m.role === "user" ? "var(--accent-cyan)" : "var(--accent-green)",
+                    }}
+                  >
                     {m.role === "user" ? "USER" : "CHIEF ASSISTANT"}
                   </span>
                   {m.intentCategory && (
@@ -663,7 +1002,10 @@ export default function App() {
                     </span>
                   )}
                   <span style={{ fontSize: "0.7rem", color: "var(--text-muted)" }}>
-                    {new Date(m.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                    {new Date(m.createdAt).toLocaleTimeString([], {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}
                   </span>
                 </div>
 
@@ -680,12 +1022,21 @@ export default function App() {
                 >
                   {m.content}
 
-                  {/* Structured Intent Details for Assistant Messages */}
                   {m.intentData && (
-                    <div style={{ marginTop: "0.5rem", paddingTop: "0.5rem", borderTop: "1px solid var(--border-color)", fontSize: "0.8rem", color: "var(--text-muted)" }}>
+                    <div
+                      style={{
+                        marginTop: "0.5rem",
+                        paddingTop: "0.5rem",
+                        borderTop: "1px solid var(--border-color)",
+                        fontSize: "0.8rem",
+                        color: "var(--text-muted)",
+                      }}
+                    >
                       {m.intentData.objective && (
                         <div>
-                          <strong style={{ color: "var(--accent-green)" }}>Mission Objective: </strong>
+                          <strong style={{ color: "var(--accent-green)" }}>
+                            Mission Objective:{" "}
+                          </strong>
                           {m.intentData.objective}
                         </div>
                       )}
@@ -701,41 +1052,26 @@ export default function App() {
                           {m.intentData.command}
                         </div>
                       )}
-                      {/* Milestone 4 - Phase 4.3: Mission Plan Card */}
-                      {Boolean(m.intentData.planningContext && (m.intentData.planningContext as Record<string, unknown>).plan) && (
-                        <div style={{ marginTop: "0.5rem", background: "var(--bg-primary)", border: "1px solid var(--border-color)", borderRadius: "6px", padding: "0.75rem" }}>
-                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
-                            <strong style={{ color: "var(--accent-cyan)", fontSize: "0.85rem" }}>
-                              Planned DAG: {String(((m.intentData.planningContext as Record<string, unknown>).plan as Record<string, unknown>).title || "Mission Plan")}
-                            </strong>
-                            <span style={{ fontSize: "0.7rem", padding: "0.1rem 0.4rem", borderRadius: "4px", background: "rgba(56, 189, 248, 0.2)", color: "var(--accent-cyan)", fontWeight: 700 }}>
-                              PLANNING (AWAITING REVIEW)
-                            </span>
-                          </div>
-                          <div style={{ fontSize: "0.8rem", color: "var(--text-main)", marginBottom: "0.5rem" }}>
-                            {String(((m.intentData.planningContext as Record<string, unknown>).plan as Record<string, unknown>).summary || "")}
-                          </div>
-                          <div style={{ display: "flex", flexDirection: "column", gap: "0.35rem" }}>
-                            {((((m.intentData.planningContext as Record<string, unknown>).plan as Record<string, unknown>).tasks as Array<Record<string, unknown>>) || []).map((t, idx: number) => (
-                              <div key={String(t.id || idx)} style={{ background: "var(--bg-card)", padding: "0.35rem 0.5rem", borderRadius: "4px", fontSize: "0.75rem" }}>
-                                <div style={{ display: "flex", justifyContent: "space-between" }}>
-                                  <span style={{ fontWeight: 600, color: "var(--accent-cyan)" }}>
-                                    #{idx + 1} [{String(t.agentRole || "").toUpperCase()}]: {String(t.title || "")}
-                                  </span>
-                                  {Array.isArray(t.dependencies) && t.dependencies.length > 0 && (
-                                    <span style={{ color: "var(--accent-amber)", fontSize: "0.7rem" }}>
-                                      Depends on: {t.dependencies.join(", ")}
-                                    </span>
-                                  )}
-                                </div>
-                                {t.expectedOutput ? (
-                                  <div style={{ color: "var(--text-muted)", marginTop: "0.15rem", fontSize: "0.7rem" }}>
-                                    Output: {String(t.expectedOutput)}
-                                  </div>
-                                ) : null}
-                              </div>
-                            ))}
-                          </div>
+                      {Boolean(
+                        m.intentData.planningContext &&
+                          (m.intentData.planningContext as Record<string, unknown>).missionId
+                      ) && (
+                        <div style={{ marginTop: "0.45rem" }}>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ fontSize: "0.75rem", padding: "0.2rem 0.55rem" }}
+                            onClick={() =>
+                              setSelectedMissionId(
+                                String(
+                                  (m.intentData?.planningContext as Record<string, unknown>)
+                                    .missionId
+                                )
+                              )
+                            }
+                          >
+                            Open Planned Mission in Mission Deck
+                          </button>
                         </div>
                       )}
                       <div style={{ fontSize: "0.7rem", marginTop: "0.25rem", opacity: 0.8 }}>
@@ -749,61 +1085,61 @@ export default function App() {
           )}
         </div>
 
-        {/* Message Input Form */}
         <form onSubmit={handleSendMessage} style={{ display: "flex", gap: "0.5rem" }}>
           <input
             type="text"
             placeholder="Type a greeting, request an objective, or ask a question..."
             value={messageInput}
             onChange={(e) => setMessageInput(e.target.value)}
-            disabled={isSendingMessage}
-            style={{
-              flex: 1,
-              background: "var(--bg-primary)",
-              border: "1px solid var(--border-color)",
-              color: "var(--text-main)",
-              padding: "0.65rem 1rem",
-              borderRadius: "6px",
-              fontSize: "0.9rem",
-            }}
+            disabled={isSendingMessage || session.authStatus !== "authenticated"}
+            className="input-field"
+            style={{ flex: 1 }}
           />
           <button
             type="submit"
-            className="btn"
-            disabled={isSendingMessage || !messageInput.trim()}
-            style={{
-              background: "var(--accent-cyan)",
-              color: "#000",
-              fontWeight: 600,
-              padding: "0.65rem 1.25rem",
-            }}
+            className="btn btn-primary"
+            disabled={
+              isSendingMessage ||
+              !messageInput.trim() ||
+              session.authStatus !== "authenticated"
+            }
           >
             {isSendingMessage ? "Triaging..." : "Send"}
           </button>
         </form>
 
-        {/* Durable Relational Memory Sub-section (collapsible) */}
         {showMemorySection && (
-          <div style={{ marginTop: "1.5rem", paddingTop: "1rem", borderTop: "1px solid var(--border-color)" }}>
-            <h4 style={{ fontSize: "0.95rem", fontWeight: 600, marginBottom: "0.75rem", color: "var(--accent-cyan)" }}>
+          <div
+            style={{
+              marginTop: "1.5rem",
+              paddingTop: "1rem",
+              borderTop: "1px solid var(--border-color)",
+            }}
+          >
+            <h4
+              style={{
+                fontSize: "0.95rem",
+                fontWeight: 600,
+                marginBottom: "0.75rem",
+                color: "var(--accent-cyan)",
+              }}
+            >
               Durable Relational Memory Store
             </h4>
-            <p style={{ fontSize: "0.8rem", color: "var(--text-muted)", marginBottom: "1rem" }}>
-              Explicit user preferences, facts, and conventions with full provenance. Durable memory is separated from transient conversation context and isolated from unauthorized instructions.
-            </p>
-
             {memoryError && (
-              <div style={{ backgroundColor: "rgba(239, 68, 68, 0.15)", border: "1px solid var(--accent-red)", padding: "0.5rem", borderRadius: "6px", marginBottom: "0.75rem", color: "var(--accent-red)", fontSize: "0.8rem" }}>
+              <div className="alert-box error" style={{ marginBottom: "0.75rem" }}>
                 {memoryError}
               </div>
             )}
 
-            {/* Add Memory Form */}
-            <form onSubmit={handleAddMemory} style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "1rem" }}>
+            <form
+              onSubmit={handleAddMemory}
+              style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "1rem" }}
+            >
               <select
                 value={newMemCategory}
                 onChange={(e) => setNewMemCategory(e.target.value as MemoryCategory)}
-                style={{ background: "var(--bg-primary)", border: "1px solid var(--border-color)", color: "var(--text-main)", padding: "0.45rem 0.75rem", borderRadius: "6px", fontSize: "0.85rem" }}
+                className="input-field"
               >
                 <option value="preference">Preference</option>
                 <option value="project_fact">Project Fact</option>
@@ -815,7 +1151,8 @@ export default function App() {
                 placeholder="Key (e.g. test_framework)"
                 value={newMemKey}
                 onChange={(e) => setNewMemKey(e.target.value)}
-                style={{ flex: 1, minWidth: "160px", background: "var(--bg-primary)", border: "1px solid var(--border-color)", color: "var(--text-main)", padding: "0.45rem 0.75rem", borderRadius: "6px", fontSize: "0.85rem" }}
+                className="input-field"
+                style={{ flex: 1, minWidth: "160px" }}
                 required
               />
               <input
@@ -823,18 +1160,18 @@ export default function App() {
                 placeholder="Content (e.g. Always use pnpm and tsx for tests)"
                 value={newMemContent}
                 onChange={(e) => setNewMemContent(e.target.value)}
-                style={{ flex: 2, minWidth: "220px", background: "var(--bg-primary)", border: "1px solid var(--border-color)", color: "var(--text-main)", padding: "0.45rem 0.75rem", borderRadius: "6px", fontSize: "0.85rem" }}
+                className="input-field"
+                style={{ flex: 2, minWidth: "220px" }}
                 required
               />
-              <button type="submit" className="btn" disabled={isAddingMemory} style={{ background: "var(--accent-green)", color: "#000", fontWeight: 600 }}>
+              <button type="submit" className="btn btn-success" disabled={isAddingMemory}>
                 {isAddingMemory ? "Saving..." : "+ Save Memory"}
               </button>
             </form>
 
-            {/* Memories List */}
             {memories.length === 0 ? (
               <p style={{ color: "var(--text-muted)", fontSize: "0.85rem", fontStyle: "italic" }}>
-                No durable memories stored yet. Add an explicit memory above.
+                No durable memories stored yet.
               </p>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
@@ -853,18 +1190,31 @@ export default function App() {
                     }}
                   >
                     <div>
-                      <span style={{ fontSize: "0.75rem", color: "var(--accent-cyan)", fontWeight: 600, marginRight: "0.5rem" }}>
+                      <span
+                        style={{
+                          fontSize: "0.75rem",
+                          color: "var(--accent-cyan)",
+                          fontWeight: 600,
+                          marginRight: "0.5rem",
+                        }}
+                      >
                         [{mem.category.toUpperCase()}: {mem.key}]
                       </span>
                       <span>{mem.content}</span>
-                      <span style={{ fontSize: "0.7rem", color: "var(--text-muted)", marginLeft: "0.5rem" }}>
+                      <span
+                        style={{
+                          fontSize: "0.7rem",
+                          color: "var(--text-muted)",
+                          marginLeft: "0.5rem",
+                        }}
+                      >
                         ({mem.provenance})
                       </span>
                     </div>
                     <button
-                      className="btn"
+                      className="btn btn-danger"
+                      style={{ fontSize: "0.75rem", padding: "0.2rem 0.5rem" }}
                       onClick={() => handleDeleteMemory(mem.id)}
-                      style={{ fontSize: "0.75rem", padding: "0.2rem 0.5rem", color: "var(--accent-red)", borderColor: "var(--accent-red)" }}
                     >
                       Delete
                     </button>
@@ -876,14 +1226,14 @@ export default function App() {
         )}
       </section>
 
-      {/* Pending Approvals Card (Milestone 3) */}
+      {/* Pending Security Approvals Card */}
       <section className="card">
         <div className="card-title">
           <span>Pending Security Approvals ({approvals.length})</span>
         </div>
         {approvals.length === 0 ? (
           <p style={{ color: "var(--text-muted)", fontSize: "0.85rem", fontStyle: "italic" }}>
-            No pending approvals. High-risk operations (file writes, process execution) will pause and await human authorization here.
+            No pending approvals. High-risk operations pause and await human authorization here.
           </p>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
@@ -897,185 +1247,91 @@ export default function App() {
                   padding: "1rem",
                 }}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "0.75rem" }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "flex-start",
+                    flexWrap: "wrap",
+                    gap: "0.75rem",
+                  }}
+                >
                   <div style={{ flex: 1, minWidth: "260px" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.25rem" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "0.5rem",
+                        marginBottom: "0.25rem",
+                      }}
+                    >
                       <span
                         style={{
                           fontSize: "0.75rem",
                           padding: "0.15rem 0.5rem",
                           borderRadius: "4px",
-                          background: app.riskLevel === "HIGH" ? "rgba(239, 68, 68, 0.2)" : "rgba(245, 158, 11, 0.2)",
-                          color: app.riskLevel === "HIGH" ? "var(--accent-red)" : "var(--accent-amber)",
+                          background:
+                            app.riskLevel === "HIGH"
+                              ? "rgba(239, 68, 68, 0.2)"
+                              : "rgba(245, 158, 11, 0.2)",
+                          color:
+                            app.riskLevel === "HIGH" ? "var(--accent-red)" : "var(--accent-amber)",
                           fontWeight: 700,
                         }}
                       >
                         {app.riskLevel} RISK
                       </span>
                       <strong style={{ fontSize: "0.9rem" }}>{app.actionType.toUpperCase()}</strong>
-                      <span className={getStatusColor(app.status)} style={{ fontSize: "0.75rem", padding: "0.1rem 0.4rem" }}>
+                      <span
+                        className={getStatusBadgeClass(app.status)}
+                        style={{ fontSize: "0.75rem", padding: "0.1rem 0.4rem" }}
+                      >
                         {app.status}
                       </span>
                     </div>
-                    <p style={{ color: "var(--text-main)", fontSize: "0.85rem", marginTop: "0.25rem" }}>{app.description}</p>
-                    <p style={{ color: "var(--text-muted)", fontSize: "0.75rem", fontFamily: "monospace", marginTop: "0.25rem" }}>
+                    <p style={{ color: "var(--text-main)", fontSize: "0.85rem", marginTop: "0.25rem" }}>
+                      {app.description}
+                    </p>
+                    <p
+                      style={{
+                        color: "var(--text-muted)",
+                        fontSize: "0.75rem",
+                        fontFamily: "monospace",
+                        marginTop: "0.25rem",
+                      }}
+                    >
                       Workspace: {app.workspaceRoot}
                     </p>
-                    <pre style={{ background: "var(--bg-secondary)", padding: "0.5rem", borderRadius: "4px", fontSize: "0.75rem", marginTop: "0.5rem", overflowX: "auto" }}>
+                    <pre
+                      style={{
+                        background: "var(--bg-secondary)",
+                        padding: "0.5rem",
+                        borderRadius: "4px",
+                        fontSize: "0.75rem",
+                        marginTop: "0.5rem",
+                        overflowX: "auto",
+                      }}
+                    >
                       {app.payload}
                     </pre>
                   </div>
                   <div style={{ display: "flex", gap: "0.5rem" }}>
                     <button
-                      className="btn"
-                      style={{ background: "var(--accent-green)", color: "#000", fontWeight: 700, padding: "0.4rem 0.85rem" }}
-                      onClick={() => handleRespondApproval(app.id, "APPROVED")}
+                      className="btn btn-success"
+                      style={{ padding: "0.4rem 0.85rem" }}
+                      onClick={() => void handleRespondApproval(app.id, "APPROVED")}
                     >
                       ✓ Approve
                     </button>
                     <button
-                      className="btn"
-                      style={{ background: "rgba(239, 68, 68, 0.2)", color: "var(--accent-red)", borderColor: "var(--accent-red)", padding: "0.4rem 0.85rem" }}
-                      onClick={() => handleRespondApproval(app.id, "REJECTED")}
+                      className="btn btn-danger"
+                      style={{ padding: "0.4rem 0.85rem" }}
+                      onClick={() => void handleRespondApproval(app.id, "REJECTED")}
                     >
                       ✕ Reject
                     </button>
                   </div>
                 </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* Mission Manager Card */}
-      <section className="card">
-        <div className="card-title">
-          <span>Mission Manager (FSM)</span>
-        </div>
-
-        {actionError && (
-          <div style={{ backgroundColor: "rgba(239, 68, 68, 0.15)", border: "1px solid var(--accent-red)", padding: "0.75rem", borderRadius: "8px", marginBottom: "1rem", color: "var(--accent-red)", fontSize: "0.85rem" }}>
-            <strong>FSM / Policy Rule:</strong> {actionError}
-          </div>
-        )}
-
-        {/* Create Mission Form */}
-        <form onSubmit={handleCreateMission} style={{ display: "flex", flexDirection: "column", gap: "0.75rem", marginBottom: "1.5rem" }}>
-          <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap" }}>
-            <input
-              type="text"
-              placeholder="Mission Title (e.g. Audit Repository Dependencies)"
-              value={newTitle}
-              onChange={(e) => setNewTitle(e.target.value)}
-              style={{ flex: 1, minWidth: "220px", background: "var(--bg-primary)", border: "1px solid var(--border-color)", color: "var(--text-main)", padding: "0.6rem 0.85rem", borderRadius: "6px" }}
-              required
-            />
-            <input
-              type="text"
-              placeholder="Objective (e.g. Scan code, resolve vulnerabilities, verify build)"
-              value={newObjective}
-              onChange={(e) => setNewObjective(e.target.value)}
-              style={{ flex: 2, minWidth: "280px", background: "var(--bg-primary)", border: "1px solid var(--border-color)", color: "var(--text-main)", padding: "0.6rem 0.85rem", borderRadius: "6px" }}
-              required
-            />
-            <button type="submit" className="btn" disabled={isCreating} style={{ background: "var(--accent-cyan)", color: "#000", fontWeight: 600 }}>
-              {isCreating ? "Creating..." : "+ Create Mission"}
-            </button>
-          </div>
-        </form>
-
-        {/* Missions List */}
-        {missions.length === 0 ? (
-          <p style={{ color: "var(--text-muted)", fontSize: "0.9rem", fontStyle: "italic" }}>
-            No missions created yet. Use the form above to initialize your first autonomous mission.
-          </p>
-        ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
-            {missions.map((m) => (
-              <div key={m.id} style={{ background: "var(--bg-primary)", border: "1px solid var(--border-color)", borderRadius: "8px", padding: "1rem" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "0.5rem" }}>
-                  <div>
-                    <h3 style={{ fontSize: "1.1rem", fontWeight: 600 }}>{m.title}</h3>
-                    <p style={{ color: "var(--text-muted)", fontSize: "0.85rem", marginTop: "0.2rem" }}>{m.objective}</p>
-                    {m.summary && (
-                      <p style={{ color: "var(--accent-cyan)", fontSize: "0.8rem", marginTop: "0.25rem", fontStyle: "italic" }}>
-                        Strategy: {m.summary}
-                      </p>
-                    )}
-                    <span style={{ fontSize: "0.75rem", color: "var(--accent-cyan)", fontFamily: "monospace" }}>ID: {m.id}</span>
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-                    <span className={getStatusColor(m.status)}>{m.status}</span>
-                  </div>
-                </div>
-
-                {/* State Machine Action Controls */}
-                <div style={{ marginTop: "0.75rem", display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
-                  <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>FSM Transitions:</span>
-                  {m.status === "DRAFT" && (
-                    <>
-                      <button className="btn" style={{ fontSize: "0.75rem", padding: "0.25rem 0.6rem" }} onClick={() => handleAddSampleTasks(m.id)}>
-                        + Add 3 Specialist Tasks
-                      </button>
-                      <button className="btn" style={{ fontSize: "0.75rem", padding: "0.25rem 0.6rem" }} onClick={() => handleTransitionMission(m.id, "PLANNING")}>
-                        Advance to PLANNING
-                      </button>
-                    </>
-                  )}
-                  {m.status === "PLANNING" && (
-                    <button className="btn" style={{ fontSize: "0.75rem", padding: "0.25rem 0.6rem" }} onClick={() => handleTransitionMission(m.id, "EXECUTING")}>
-                      Advance to EXECUTING
-                    </button>
-                  )}
-                  {m.status === "EXECUTING" && (
-                    <button className="btn" style={{ fontSize: "0.75rem", padding: "0.25rem 0.6rem" }} onClick={() => handleTransitionMission(m.id, "COMPLETED")}>
-                      Mark COMPLETED
-                    </button>
-                  )}
-                </div>
-
-                {/* Tasks Breakdown */}
-                {m.tasks && m.tasks.length > 0 ? (
-                  <div style={{ marginTop: "1rem", borderTop: "1px solid var(--border-color)", paddingTop: "0.75rem" }}>
-                    <div style={{ fontSize: "0.8rem", color: "var(--text-muted)", textTransform: "uppercase", marginBottom: "0.5rem" }}>
-                      Decomposed Tasks ({m.tasks.length})
-                    </div>
-                    <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
-                      {m.tasks.map((t) => (
-                        <div key={t.id} style={{ display: "flex", flexDirection: "column", background: "var(--bg-secondary)", padding: "0.5rem 0.75rem", borderRadius: "6px", fontSize: "0.85rem", gap: "0.25rem" }}>
-                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                            <div>
-                              <span style={{ color: "var(--accent-cyan)", fontWeight: 600, marginRight: "0.5rem" }}>
-                                #{t.sequenceOrder + 1} [{t.agentRole.toUpperCase()}]
-                              </span>
-                              <span>{t.title}</span>
-                            </div>
-                            <span className={getStatusColor(t.status)} style={{ fontSize: "0.75rem", padding: "0.15rem 0.5rem" }}>
-                              {t.status}
-                            </span>
-                          </div>
-                          {((t.dependencies && t.dependencies.length > 0) || t.expectedOutput) && (
-                            <div style={{ fontSize: "0.75rem", color: "var(--text-muted)", display: "flex", gap: "1rem", flexWrap: "wrap", marginTop: "0.15rem" }}>
-                              {t.dependencies && t.dependencies.length > 0 && (
-                                <span style={{ color: "var(--accent-amber)" }}>
-                                  Prerequisites: {t.dependencies.join(", ")}
-                                </span>
-                              )}
-                              {t.expectedOutput && (
-                                <span>Target Output: {t.expectedOutput}</span>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                ) : (
-                  <div style={{ marginTop: "0.75rem", fontSize: "0.8rem", color: "var(--text-muted)", fontStyle: "italic" }}>
-                    No tasks configured for this mission.
-                  </div>
-                )}
               </div>
             ))}
           </div>

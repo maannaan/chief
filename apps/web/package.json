@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "test": "tsx src/test-api-client.ts"
+    "test": "tsx src/test-api-client.ts && tsx src/test-stage52.ts"
   },
   "dependencies": {
     "@chief/types": "workspace:*",

@@ -363,6 +363,8 @@ async function runPhase43Tests() {
     const planBody = JSON.parse(apiPlanRes.body);
     assert.ok(planBody.mission);
     assert.equal(planBody.mission.status, "PLANNING");
+    assert.equal(planBody.mission.planHash, undefined, "mission.planHash must remain unset prior to approval");
+    assert.ok(typeof planBody.planHash === "string" && /^[0-9a-f]{64}$/.test(planBody.planHash));
     assert.ok(planBody.plan);
     assert.ok(planBody.dag);
     assert.equal(planBody.dag.nodeCount, 3);
@@ -389,6 +391,7 @@ async function runPhase43Tests() {
     assert.equal(dagRes.statusCode, 200);
     const dagBody = JSON.parse(dagRes.body);
     assert.equal(dagBody.missionId, planBody.mission.id);
+    assert.equal(dagBody.planHash, planBody.planHash);
     assert.equal(dagBody.nodeCount, 3);
     assert.equal(dagBody.edgeCount, 2);
     assert.ok(Array.isArray(dagBody.topologicalLevels));

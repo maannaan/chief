@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync, FastifyRequest, FastifyReply } from "fastify";
 import type {
   AgentRole,
+  Mission,
   MissionStatus,
   TaskStatus,
   ExecutionScope,
@@ -14,6 +15,7 @@ import {
 } from "../mission/manager.js";
 import { MissionPlanner } from "../planning/planner.js";
 import { validateAndOrderDag, PlanValidationError } from "../planning/dag.js";
+import { computePlanHash } from "../execution/plan-hash.js";
 import {
   SecurityBoundaryError,
   type WorkspaceRegistry,
@@ -128,6 +130,17 @@ async function resolveRouteOperatorIdentity(
   }
 }
 
+function tryComputePlanHash(mission: Mission): string | null {
+  try {
+    return computePlanHash(mission);
+  } catch (err) {
+    if (err instanceof PlanValidationError) {
+      return null;
+    }
+    throw err;
+  }
+}
+
 export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
   fastify,
   options
@@ -183,11 +196,13 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
       });
 
       const mission = await missionManager.createMissionWithPlan(planResult);
+      const planHash = tryComputePlanHash(mission);
 
       return reply.status(201).send({
         mission,
         plan: planResult,
         dag: planResult.dag,
+        planHash,
       });
     } catch (err) {
       if (err instanceof PlanValidationError) {
@@ -220,6 +235,7 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
       return reply.status(200).send({
         missionId: mission.id,
         status: mission.status,
+        planHash: null,
         nodeCount: 0,
         edgeCount: 0,
         topologicalLevels: [],
@@ -239,9 +255,11 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
 
     try {
       const dagValidation = validateAndOrderDag(plannedTasks);
+      const planHash = tryComputePlanHash(mission);
       return reply.status(200).send({
         missionId: mission.id,
         status: mission.status,
+        planHash,
         ...dagValidation.dag,
         tasks: dagValidation.orderedTasks,
       });
