@@ -46,6 +46,7 @@ async function runPhase44Stage3Tests() {
     dbPath,
     workspaceRoots: [workspaceRoot],
     authToken: testAuthToken,
+    dataDir: tempDir,
   });
 
   const { server, dbCtx, missionManager, workspaceRegistry, executionEngine } = serverInstance;

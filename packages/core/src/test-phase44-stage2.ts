@@ -544,6 +544,7 @@ async function runPhase44Stage2Tests() {
     workspaceRoots: [workspaceRoot],
     authToken: testAuthToken,
     llmProvider: mockLlm,
+    dataDir: tempDir,
   });
 
   const authHeaders = {

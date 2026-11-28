@@ -126,6 +126,7 @@ async function runRemediationSuite() {
       dbPath: path.join(tempDir, "api_test.db"),
       workspaceRoots: [canonicalWorkspace],
       authToken: testAuthToken,
+      dataDir: tempDir,
     });
     const app = serverInstance.server;
 

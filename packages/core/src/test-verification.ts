@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { initDatabase } from "./db/client.js";
 import { MissionManager, InvalidStateTransitionError } from "./mission/manager.js";
@@ -10,7 +11,8 @@ async function runVerification() {
   console.log("  CHIEF Milestone 2.1: Reliability & Edge-Case Suite");
   console.log("=======================================================\n");
 
-  const tempDbPath = path.resolve(process.cwd(), "data", `test_${Date.now()}.db`);
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "chief-verification-test-"));
+  const tempDbPath = path.join(tempDir, `test_${Date.now()}.db`);
 
   try {
     const dbCtx = initDatabase(tempDbPath);
@@ -268,7 +270,7 @@ async function runVerification() {
     // TEST 14: Fastify HTTP REST Endpoints with Boundary Validation
     // -----------------------------------------------------------------
     process.stdout.write("[TEST 14] Testing Fastify REST input boundaries & validation... ");
-    const { server, authToken } = await buildServer({ dbPath: tempDbPath });
+    const { server, authToken } = await buildServer({ dbPath: tempDbPath, dataDir: tempDir });
 
     // Payload validation: Title too long (> 255 chars)
     const tooLongTitle = "A".repeat(256);
@@ -336,13 +338,9 @@ async function runVerification() {
     console.log("  ALL 15 COMPREHENSIVE VERIFICATION TESTS PASSED!");
     console.log("=======================================================\n");
   } finally {
-    // Cleanup temporary test database files
+    // Cleanup temporary test directory and database files
     try {
-      if (fs.existsSync(tempDbPath)) fs.unlinkSync(tempDbPath);
-      const wal = `${tempDbPath}-wal`;
-      if (fs.existsSync(wal)) fs.unlinkSync(wal);
-      const shm = `${tempDbPath}-shm`;
-      if (fs.existsSync(shm)) fs.unlinkSync(shm);
+      fs.rmSync(tempDir, { recursive: true, force: true });
     } catch {
       // Ignore cleanup error
     }

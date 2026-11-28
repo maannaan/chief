@@ -1,4 +1,4 @@
-import type { FastifyPluginAsync } from "fastify";
+import type { FastifyPluginAsync, FastifyRequest, FastifyReply } from "fastify";
 import type {
   AgentRole,
   MissionStatus,
@@ -19,7 +19,16 @@ import {
   type WorkspaceRegistry,
   type VerificationTrustProof,
 } from "../security/jail.js";
-import { resolveOperatorIdentity, loadOrCreateHmacSecret } from "../security/identity.js";
+import {
+  resolveOperatorIdentity,
+  loadOrCreateHmacSecret,
+  ConfigurationError,
+  InvalidSubjectError,
+  InvalidTokenError,
+  SubjectNotAuthorizedError,
+  type IdpTokenVerifier,
+  type ResolvedOperatorIdentity,
+} from "../security/identity.js";
 import type { ExecutionEngine, ConflictError } from "../execution/engine.js";
 
 interface MissionRoutesOptions {
@@ -28,6 +37,8 @@ interface MissionRoutesOptions {
   workspaceRegistry?: WorkspaceRegistry;
   executionEngine?: ExecutionEngine;
   authToken?: string;
+  hmacSecret?: string;
+  idpVerifier?: IdpTokenVerifier;
 }
 
 const ALLOWED_MISSION_STATUSES: MissionStatus[] = [
@@ -49,6 +60,73 @@ const ALLOWED_TASK_STATUSES: TaskStatus[] = [
 ];
 
 const ALLOWED_AGENT_ROLES: AgentRole[] = ["researcher", "engineer", "reviewer"];
+
+/**
+ * Resolves operator identity from preHandler context or enforces standalone route auth parity.
+ */
+async function resolveRouteOperatorIdentity(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  options: MissionRoutesOptions
+): Promise<ResolvedOperatorIdentity | null> {
+  const prebound = (request as any).operatorIdentity as ResolvedOperatorIdentity | undefined;
+  if (prebound) {
+    return prebound;
+  }
+
+  const authHeader = request.headers["x-chief-auth"] ?? request.headers.authorization;
+  if (!authHeader) {
+    await reply.status(401).send({
+      error: "Unauthorized",
+      message: "Authentication required. Missing 'X-Chief-Auth' or 'Authorization' header.",
+    });
+    return null;
+  }
+
+  const rawToken =
+    typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7).trim()
+      : String(authHeader).trim();
+
+  if (!rawToken) {
+    await reply.status(401).send({
+      error: "Unauthorized",
+      message: "Authentication required. Empty token.",
+    });
+    return null;
+  }
+
+  const isIdpMode = process.env.CHIEF_AUTH_MODE === "idp";
+  if (!isIdpMode) {
+    if (!options.authToken || rawToken !== options.authToken) {
+      await reply.status(401).send({
+        error: "Unauthorized",
+        message: "Invalid authentication credentials.",
+      });
+      return null;
+    }
+  }
+
+  try {
+    const hmacSecret = options.hmacSecret ?? loadOrCreateHmacSecret();
+    return resolveOperatorIdentity(request, rawToken, hmacSecret);
+  } catch (err: any) {
+    if (err instanceof InvalidSubjectError || err instanceof InvalidTokenError || err?.message?.includes("HTTP 401")) {
+      await reply.status(401).send({ error: "Unauthorized", message: err.message });
+      return null;
+    }
+    if (err instanceof SubjectNotAuthorizedError || err?.message?.includes("HTTP 403")) {
+      await reply.status(403).send({ error: "Forbidden", message: err.message });
+      return null;
+    }
+    if (err instanceof ConfigurationError) {
+      await reply.status(500).send({ error: "ConfigurationError", message: err.message });
+      return null;
+    }
+    await reply.status(400).send({ error: "BadRequest", message: err.message });
+    return null;
+  }
+}
 
 export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
   fastify,
@@ -464,29 +542,10 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
     const { id: missionId } = request.params;
     const { workspaceRoot, executionScope, trustProof, expectedPlanHash } = request.body ?? {};
 
-    // 1. Resolve effective raw auth token from request
-    const authHeader = request.headers["x-chief-auth"] ?? request.headers.authorization;
-    const rawAuthToken =
-      typeof authHeader === "string" && authHeader.startsWith("Bearer ")
-        ? authHeader.slice(7).trim()
-        : String(authHeader ?? options.authToken ?? "").trim();
-
-    // 2. Resolve Operator Identity (strictly derives identity; rejects caller-supplied identity headers/body)
-    let operatorIdentity;
-    try {
-      const hmacSecret = loadOrCreateHmacSecret();
-      operatorIdentity = resolveOperatorIdentity(request, rawAuthToken, hmacSecret);
-    } catch (err) {
-      if (err instanceof SecurityBoundaryError) {
-        if (err.message.includes("HTTP 401")) {
-          return reply.status(401).send({ error: "Unauthorized", message: err.message });
-        }
-        if (err.message.includes("HTTP 403")) {
-          return reply.status(403).send({ error: "Forbidden", message: err.message });
-        }
-        return reply.status(400).send({ error: "BadRequest", message: err.message });
-      }
-      throw err;
+    // 1. Resolve Operator Identity (enforces static-token auth parity when registered standalone)
+    const operatorIdentity = await resolveRouteOperatorIdentity(request, reply, options);
+    if (!operatorIdentity) {
+      return;
     }
 
     // 3. Validate required request fields
@@ -552,35 +611,9 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
       taskActions?: Record<string, { tool: ToolName; params: Record<string, unknown> }>;
     };
   }>("/api/missions/:id/execute", async (request, reply) => {
-    const authHeader = request.headers["x-chief-auth"] ?? request.headers.authorization;
-    if (!authHeader) {
-      return reply.status(401).send({
-        error: "Unauthorized",
-        message: "Authentication required. Missing 'X-Chief-Auth' or 'Authorization' header.",
-      });
-    }
-
-    const rawToken =
-      typeof authHeader === "string" && authHeader.startsWith("Bearer ")
-        ? authHeader.slice(7).trim()
-        : String(authHeader).trim();
-
-    if (!options.authToken || rawToken !== options.authToken) {
-      return reply.status(401).send({
-        error: "Unauthorized",
-        message: "Invalid authentication credentials.",
-      });
-    }
-
-    const hmacSecret = loadOrCreateHmacSecret();
-    let operatorIdentity;
-    try {
-      operatorIdentity = resolveOperatorIdentity(request, rawToken, hmacSecret);
-    } catch (err: any) {
-      return reply.status(401).send({
-        error: "InvalidIdentity",
-        message: err.message,
-      });
+    const operatorIdentity = await resolveRouteOperatorIdentity(request, reply, options);
+    if (!operatorIdentity) {
+      return;
     }
 
     const executionEngine = options.executionEngine;
@@ -628,35 +661,9 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
   fastify.post<{
     Params: { id: string };
   }>("/api/missions/:id/cancel", async (request, reply) => {
-    const authHeader = request.headers["x-chief-auth"] ?? request.headers.authorization;
-    if (!authHeader) {
-      return reply.status(401).send({
-        error: "Unauthorized",
-        message: "Authentication required. Missing 'X-Chief-Auth' or 'Authorization' header.",
-      });
-    }
-
-    const rawToken =
-      typeof authHeader === "string" && authHeader.startsWith("Bearer ")
-        ? authHeader.slice(7).trim()
-        : String(authHeader).trim();
-
-    if (!options.authToken || rawToken !== options.authToken) {
-      return reply.status(401).send({
-        error: "Unauthorized",
-        message: "Invalid authentication credentials.",
-      });
-    }
-
-    const hmacSecret = loadOrCreateHmacSecret();
-    let operatorIdentity;
-    try {
-      operatorIdentity = resolveOperatorIdentity(request, rawToken, hmacSecret);
-    } catch (err: any) {
-      return reply.status(401).send({
-        error: "InvalidIdentity",
-        message: err.message,
-      });
+    const operatorIdentity = await resolveRouteOperatorIdentity(request, reply, options);
+    if (!operatorIdentity) {
+      return;
     }
 
     const executionEngine = options.executionEngine;
@@ -690,35 +697,9 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
     Params: { id: string };
     Body: TaskRetryRequest;
   }>("/api/tasks/:id/retry", async (request, reply) => {
-    const authHeader = request.headers["x-chief-auth"] ?? request.headers.authorization;
-    if (!authHeader) {
-      return reply.status(401).send({
-        error: "Unauthorized",
-        message: "Authentication required. Missing 'X-Chief-Auth' or 'Authorization' header.",
-      });
-    }
-
-    const rawToken =
-      typeof authHeader === "string" && authHeader.startsWith("Bearer ")
-        ? authHeader.slice(7).trim()
-        : String(authHeader).trim();
-
-    if (!options.authToken || rawToken !== options.authToken) {
-      return reply.status(401).send({
-        error: "Unauthorized",
-        message: "Invalid authentication credentials.",
-      });
-    }
-
-    const hmacSecret = loadOrCreateHmacSecret();
-    let operatorIdentity;
-    try {
-      operatorIdentity = resolveOperatorIdentity(request, rawToken, hmacSecret);
-    } catch (err: any) {
-      return reply.status(401).send({
-        error: "InvalidIdentity",
-        message: err.message,
-      });
+    const operatorIdentity = await resolveRouteOperatorIdentity(request, reply, options);
+    if (!operatorIdentity) {
+      return;
     }
 
     const executionEngine = options.executionEngine;

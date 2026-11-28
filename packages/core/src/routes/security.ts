@@ -7,10 +7,16 @@ import { PermissionDeniedError } from "../security/policy.js";
 import { EntityNotFoundError } from "../mission/manager.js";
 import { tasks } from "../db/schema.js";
 import { ALLOWED_FRONTEND_ORIGINS } from "../index.js";
+import {
+  checkIdentityAntiSpoofing,
+  type IdpTokenVerifier,
+} from "../security/identity.js";
 
 interface SecurityRoutesOptions {
   executionEngine: ExecutionEngine;
   authToken: string;
+  hmacSecret?: string;
+  idpVerifier?: IdpTokenVerifier;
 }
 
 export function verifyAuthAndOrigin(
@@ -18,6 +24,11 @@ export function verifyAuthAndOrigin(
   reply: FastifyReply,
   expectedToken: string
 ): boolean {
+  // If request has already been authenticated and identity bound by preHandler hook
+  if ((request as any).operatorIdentity) {
+    return true;
+  }
+
   // SEC-02: Browser Origin validation (CSRF protection)
   const origin = request.headers.origin;
   if (origin && !ALLOWED_FRONTEND_ORIGINS.has(origin)) {
@@ -75,6 +86,15 @@ export const securityRoutes: FastifyPluginAsync<SecurityRoutesOptions> = async (
     Params: { id: string };
     Body: { decision?: "APPROVED" | "REJECTED"; expectedPayload?: string };
   }>("/api/approvals/:id/respond", async (request, reply) => {
+    try {
+      checkIdentityAntiSpoofing(request);
+    } catch (err: any) {
+      return reply.status(400).send({
+        error: "BadRequest",
+        message: err.message,
+      });
+    }
+
     if (!verifyAuthAndOrigin(request, reply, authToken)) {
       return;
     }

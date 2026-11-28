@@ -47,6 +47,7 @@ async function runPhase41Tests() {
     dbPath,
     workspaceRoots: [workspaceRoot],
     authToken: testAuthToken,
+    dataDir: tempDir,
   });
 
   try {
@@ -953,7 +954,7 @@ async function runPhase41Tests() {
     console.log("PASSED (Audit logging verified for trust transitions)");
 
     console.log("\n=======================================================");
-    console.log("  ALL PHASE 4.1 & REMEDIATION TESTS PASSED! (39/39)");
+    console.log("  ALL PHASE 4.1 & REMEDIATION TESTS PASSED! (44/44)");
     console.log("=======================================================\n");
   } finally {
     try {

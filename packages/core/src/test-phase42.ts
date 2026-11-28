@@ -33,6 +33,7 @@ async function runPhase42Tests() {
     workspaceRoots: [workspaceRoot],
     authToken: testAuthToken,
     llmProvider: mockLlm,
+    dataDir: tempDir,
   });
 
   const authHeaders = {
@@ -623,7 +624,7 @@ async function runPhase42Tests() {
     }
 
     console.log("\n=======================================================");
-    console.log("  ALL PHASE 4.2 TESTS PASSED! (27/27)");
+    console.log("  ALL PHASE 4.2 TESTS PASSED! (28/28)");
     console.log("=======================================================\n");
   } finally {
     try {

@@ -3,6 +3,7 @@ import cors from "@fastify/cors";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { AuthBootstrapResponse } from "@chief/types";
 import { healthRoutes } from "./routes/health.js";
 import { missionRoutes } from "./routes/missions.js";
 import { securityRoutes, verifyAuthAndOrigin } from "./routes/security.js";
@@ -17,6 +18,18 @@ import { MemoryStore } from "./memory/store.js";
 import { IntentAnalyzer } from "./conversation/intent.js";
 import { createLlmProvider, type LlmProvider } from "./llm/index.js";
 import { MissionPlanner } from "./planning/index.js";
+import {
+  validateStartupConfiguration,
+  checkIdentityAntiSpoofing,
+  resolveOperatorIdentity,
+  type IdpTokenVerifier,
+  type VerifiedIdpClaims,
+  ConfigurationError,
+  InvalidSubjectError,
+  InvalidTokenError,
+  InvalidTokenClaimsError,
+  SubjectNotAuthorizedError,
+} from "./security/identity.js";
 
 // SEC-02: Default host must be strictly 127.0.0.1 (not 0.0.0.0)
 const PORT = Number(process.env.PORT ?? 3001);
@@ -39,14 +52,31 @@ export interface ServerInstance {
   intentAnalyzer: IntentAnalyzer;
   llmProvider: LlmProvider;
   authToken: string;
+  hmacSecret: string;
+  idpVerifier?: IdpTokenVerifier;
+  authMode: "static" | "idp";
 }
 
-export async function buildServer(options?: {
+export interface BuildServerOptions {
   dbPath?: string;
   workspaceRoots?: string[];
   authToken?: string;
   llmProvider?: LlmProvider;
-}): Promise<ServerInstance> {
+  idpVerifier?: IdpTokenVerifier;
+  dataDir?: string;
+}
+
+export async function buildServer(options?: BuildServerOptions): Promise<ServerInstance> {
+  // Phase 4.4 Stage 4: Fail-closed startup configuration validation
+  const validatedConfig = await validateStartupConfiguration({
+    idpVerifier: options?.idpVerifier,
+    dataDir: options?.dataDir,
+    authToken: options?.authToken,
+  });
+
+  const { authMode, hmacSecret, idpVerifier, staticAuthToken } = validatedConfig;
+  const authToken = staticAuthToken;
+
   const dbCtx = initDatabase(options?.dbPath);
   const missionManager = new MissionManager(dbCtx);
 
@@ -61,15 +91,9 @@ export async function buildServer(options?: {
   const intentAnalyzer = new IntentAnalyzer(llmProvider, memoryStore);
   const missionPlanner = new MissionPlanner(llmProvider);
 
-  // SEC-02: Cryptographic local API token bootstrap
-  const authToken =
-    options?.authToken ??
-    process.env.CHIEF_AUTH_TOKEN ??
-    crypto.randomBytes(32).toString("hex");
-
   // Write session token to local data directory with restrictive permissions
   try {
-    const dataDir = path.resolve(process.cwd(), "data");
+    const dataDir = options?.dataDir ?? path.resolve(process.cwd(), "data");
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });
     }
@@ -122,7 +146,7 @@ export async function buildServer(options?: {
     ],
   });
 
-  // SEC-02 & Phase 4.1: Universal Authentication on all non-health, non-bootstrap routes
+  // SEC-02 & Phase 4.4: Universal Authentication and Identity Propagation on all protected routes
   server.addHook("preHandler", async (request, reply) => {
     // Exempt CORS preflight requests
     if (request.method === "OPTIONS") {
@@ -135,10 +159,101 @@ export async function buildServer(options?: {
       return;
     }
 
-    // Enforce authentication & Origin validation across every route
-    const isValid = verifyAuthAndOrigin(request, reply, authToken);
-    if (!isValid) {
-      return reply;
+    // 1. Identity Anti-Spoofing: reject caller-supplied identity headers or body fields
+    try {
+      checkIdentityAntiSpoofing(request);
+    } catch (err: any) {
+      return reply.status(400).send({
+        error: "BadRequest",
+        message: err.message,
+      });
+    }
+
+    // 2. Origin validation (CSRF protection)
+    const origin = request.headers.origin;
+    if (origin && !ALLOWED_FRONTEND_ORIGINS.has(origin)) {
+      return reply.status(403).send({
+        error: "Forbidden",
+        message: `CORS / CSRF protection: Origin '${origin}' is not authorized.`,
+      });
+    }
+
+    // 3. Extract authentication token
+    const authHeader = request.headers["x-chief-auth"] ?? request.headers.authorization;
+    if (!authHeader) {
+      return reply.status(401).send({
+        error: "Unauthorized",
+        message: "Authentication required. Missing 'X-Chief-Auth' or 'Authorization' header.",
+      });
+    }
+
+    const rawToken =
+      typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+        ? authHeader.slice(7).trim()
+        : String(authHeader).trim();
+
+    if (!rawToken) {
+      return reply.status(401).send({
+        error: "Unauthorized",
+        message: "Authentication required. Empty token.",
+      });
+    }
+
+    // 4. Authenticate & Bind Operator Identity based on mode
+    if (authMode === "idp") {
+      if (!idpVerifier) {
+        return reply.status(500).send({
+          error: "InternalError",
+          message: "IdP verifier is not configured.",
+        });
+      }
+
+      let verifiedClaims: VerifiedIdpClaims;
+      try {
+        verifiedClaims = await idpVerifier.verifyToken(rawToken);
+      } catch (err: any) {
+        if (err instanceof InvalidSubjectError || err instanceof InvalidTokenError || err instanceof InvalidTokenClaimsError) {
+          return reply.status(401).send({ error: "Unauthorized", message: err.message });
+        }
+        return reply.status(401).send({
+          error: "Unauthorized",
+          message: `Token verification failed: ${err.message}`,
+        });
+      }
+
+      try {
+        const operatorIdentity = resolveOperatorIdentity(request, rawToken, hmacSecret, {
+          verifiedClaims,
+        });
+        (request as any).sessionClaims = verifiedClaims;
+        (request as any).operatorIdentity = operatorIdentity;
+      } catch (err: any) {
+        if (err instanceof InvalidSubjectError) {
+          return reply.status(401).send({ error: "Unauthorized", message: err.message });
+        }
+        if (err instanceof SubjectNotAuthorizedError) {
+          return reply.status(403).send({ error: "Forbidden", message: err.message });
+        }
+        return reply.status(403).send({ error: "Forbidden", message: err.message });
+      }
+    } else {
+      // Static Mode
+      if (rawToken !== authToken) {
+        return reply.status(401).send({
+          error: "Unauthorized",
+          message: "Invalid authentication credentials.",
+        });
+      }
+
+      try {
+        const operatorIdentity = resolveOperatorIdentity(request, rawToken, hmacSecret);
+        (request as any).operatorIdentity = operatorIdentity;
+      } catch (err: any) {
+        if (err instanceof ConfigurationError) {
+          return reply.status(500).send({ error: "ConfigurationError", message: err.message });
+        }
+        return reply.status(403).send({ error: "Forbidden", message: err.message });
+      }
     }
   });
 
@@ -162,7 +277,20 @@ export async function buildServer(options?: {
       });
     }
 
-    return reply.status(200).send({ token: authToken });
+    if (authMode === "idp") {
+      const idpPayload: AuthBootstrapResponse = {
+        authMode: "idp",
+        tokenBootstrapAvailable: false,
+        message: "Static token bootstrap is disabled in IdP mode. Supply an IdP Bearer token via Authorization.",
+      };
+      return reply.status(200).send(idpPayload);
+    }
+
+    const staticPayload: AuthBootstrapResponse = {
+      authMode: "static",
+      token: authToken,
+    };
+    return reply.status(200).send(staticPayload);
   });
 
   await server.register(healthRoutes);
@@ -172,8 +300,15 @@ export async function buildServer(options?: {
     workspaceRegistry,
     executionEngine,
     authToken,
+    hmacSecret,
+    idpVerifier,
   });
-  await server.register(securityRoutes, { executionEngine, authToken });
+  await server.register(securityRoutes, {
+    executionEngine,
+    authToken,
+    hmacSecret,
+    idpVerifier,
+  });
   await server.register(conversationRoutes, {
     conversationManager,
     intentAnalyzer,
@@ -197,6 +332,9 @@ export async function buildServer(options?: {
     intentAnalyzer,
     llmProvider,
     authToken,
+    hmacSecret,
+    idpVerifier,
+    authMode,
   };
 }
 
@@ -228,4 +366,3 @@ export * from "./execution/plan-hash.js";
 export * from "./execution/scheduler.js";
 export * from "./execution/engine.js";
 export * from "./security/identity.js";
-
