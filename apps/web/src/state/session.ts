@@ -16,6 +16,16 @@ export type SseConnectionStatus =
   | "reconnecting"
   | "stopped";
 
+export interface PendingMicroApprovalNotice {
+  approvalId: string;
+  taskId: string;
+  missionId: string | null;
+  actionType: "file_write" | "command_exec" | "network_request";
+  description: string;
+  riskLevel: "LOW" | "MEDIUM" | "HIGH";
+  timestamp: string;
+}
+
 export interface ChiefSessionState {
   authMode: AuthMode | "unknown";
   authStatus: SessionAuthStatus;
@@ -27,6 +37,9 @@ export interface ChiefSessionState {
   sseWarning: string | null;
   lastSseEventAt: string | null;
   recentEvents: ChiefServerEvent[];
+  pendingMicroApprovals: Record<string, PendingMicroApprovalNotice>;
+  activeMicroApprovalId: string | null;
+  isMicroApprovalDrawerOpen: boolean;
 }
 
 export const MAX_SSE_RECONNECT_ATTEMPTS = 5;
@@ -44,6 +57,9 @@ export function createInitialSessionState(): ChiefSessionState {
     sseWarning: null,
     lastSseEventAt: null,
     recentEvents: [],
+    pendingMicroApprovals: {},
+    activeMicroApprovalId: null,
+    isMicroApprovalDrawerOpen: false,
   };
 }
 
@@ -60,7 +76,25 @@ export type SessionAction =
   | { type: "SSE_EVENT"; event: ChiefServerEvent }
   | { type: "SSE_FRAME_WARNING"; warning: string }
   | { type: "SSE_RECONNECT_SCHEDULED"; attempt: number; error: string }
-  | { type: "SSE_STOPPED"; error: string | null };
+  | { type: "SSE_STOPPED"; error: string | null }
+  | {
+      type: "MICRO_APPROVAL_PENDING";
+      approval: PendingMicroApprovalNotice;
+      selectedMissionId: string | null;
+    }
+  | {
+      type: "MICRO_APPROVAL_DRAWER_SET_OPEN";
+      open: boolean;
+      approvalId?: string | null;
+      selectedMissionId?: string | null;
+    }
+  | { type: "SELECTED_MISSION_CHANGED"; selectedMissionId: string | null }
+  | {
+      type: "MICRO_APPROVAL_RECONCILE_MISSIONS";
+      missions: Array<{ id: string; tasks: Array<{ id: string }> }>;
+      selectedMissionId: string | null;
+    }
+  | { type: "MICRO_APPROVAL_RESOLVED"; approvalId: string };
 
 export function sessionReducer(
   state: ChiefSessionState,
@@ -99,6 +133,9 @@ export function sessionReducer(
         sseReconnectAttempt: 0,
         sseError: null,
         sseWarning: null,
+        pendingMicroApprovals: {},
+        activeMicroApprovalId: null,
+        isMicroApprovalDrawerOpen: false,
       };
 
     case "BOOTSTRAP_FAILED":
@@ -109,6 +146,9 @@ export function sessionReducer(
         authMessage: action.message,
         sseStatus: "stopped",
         sseWarning: null,
+        pendingMicroApprovals: {},
+        activeMicroApprovalId: null,
+        isMicroApprovalDrawerOpen: false,
       };
 
     case "SET_IDP_TOKEN": {
@@ -123,6 +163,9 @@ export function sessionReducer(
           sseStatus: "idle",
           sseReconnectAttempt: 0,
           sseWarning: null,
+          pendingMicroApprovals: {},
+          activeMicroApprovalId: null,
+          isMicroApprovalDrawerOpen: false,
         };
       }
       return {
@@ -134,6 +177,9 @@ export function sessionReducer(
         sseReconnectAttempt: 0,
         sseError: null,
         sseWarning: null,
+        pendingMicroApprovals: {},
+        activeMicroApprovalId: null,
+        isMicroApprovalDrawerOpen: false,
       };
     }
 
@@ -147,6 +193,9 @@ export function sessionReducer(
         sseReconnectAttempt: 0,
         sseError: null,
         sseWarning: null,
+        pendingMicroApprovals: {},
+        activeMicroApprovalId: null,
+        isMicroApprovalDrawerOpen: false,
       };
 
     case "AUTH_EXPIRED_401":
@@ -159,6 +208,9 @@ export function sessionReducer(
         sseReconnectAttempt: 0,
         sseError: action.message,
         sseWarning: null,
+        pendingMicroApprovals: {},
+        activeMicroApprovalId: null,
+        isMicroApprovalDrawerOpen: false,
       };
 
     case "AUTH_FORBIDDEN_403":
@@ -170,6 +222,9 @@ export function sessionReducer(
         sseReconnectAttempt: 0,
         sseError: action.message,
         sseWarning: null,
+        pendingMicroApprovals: {},
+        activeMicroApprovalId: null,
+        isMicroApprovalDrawerOpen: false,
       };
 
     case "SSE_CONNECTING":
@@ -217,7 +272,156 @@ export function sessionReducer(
         sseError: action.error,
         sseWarning: null,
       };
+
+    case "MICRO_APPROVAL_PENDING": {
+      const nextApprovals = {
+        ...state.pendingMicroApprovals,
+        [action.approval.approvalId]: action.approval,
+      };
+      const matchesSelected = Boolean(
+        action.selectedMissionId &&
+          action.approval.missionId &&
+          action.approval.missionId === action.selectedMissionId
+      );
+      if (matchesSelected && !state.isMicroApprovalDrawerOpen) {
+        return {
+          ...state,
+          pendingMicroApprovals: nextApprovals,
+          activeMicroApprovalId: action.approval.approvalId,
+          isMicroApprovalDrawerOpen: true,
+        };
+      }
+      return {
+        ...state,
+        pendingMicroApprovals: nextApprovals,
+      };
+    }
+
+    case "MICRO_APPROVAL_DRAWER_SET_OPEN": {
+      if (!action.open) {
+        return {
+          ...state,
+          activeMicroApprovalId: null,
+          isMicroApprovalDrawerOpen: false,
+        };
+      }
+      const targetId = action.approvalId ?? state.activeMicroApprovalId;
+      const target = targetId ? state.pendingMicroApprovals[targetId] : undefined;
+      if (!target) {
+        return state;
+      }
+      if (
+        action.selectedMissionId !== undefined &&
+        target.missionId !== action.selectedMissionId
+      ) {
+        return {
+          ...state,
+          activeMicroApprovalId: null,
+          isMicroApprovalDrawerOpen: false,
+        };
+      }
+      return {
+        ...state,
+        activeMicroApprovalId: target.approvalId,
+        isMicroApprovalDrawerOpen: true,
+      };
+    }
+
+    case "SELECTED_MISSION_CHANGED": {
+      if (!state.isMicroApprovalDrawerOpen || !state.activeMicroApprovalId) {
+        return state;
+      }
+      const active = state.pendingMicroApprovals[state.activeMicroApprovalId];
+      if (!active || active.missionId !== action.selectedMissionId) {
+        return {
+          ...state,
+          activeMicroApprovalId: null,
+          isMicroApprovalDrawerOpen: false,
+        };
+      }
+      return state;
+    }
+
+    case "MICRO_APPROVAL_RECONCILE_MISSIONS": {
+      const taskToMissionId = new Map<string, string>();
+      for (const m of action.missions) {
+        for (const t of m.tasks) {
+          taskToMissionId.set(t.id, m.id);
+        }
+      }
+
+      let changed = false;
+      const nextApprovals: Record<string, PendingMicroApprovalNotice> = {
+        ...state.pendingMicroApprovals,
+      };
+      let nextActiveId = state.activeMicroApprovalId;
+      let nextDrawerOpen = state.isMicroApprovalDrawerOpen;
+
+      for (const [id, notice] of Object.entries(state.pendingMicroApprovals)) {
+        if (notice.missionId !== null) continue;
+        const resolvedMissionId = taskToMissionId.get(notice.taskId);
+        if (!resolvedMissionId) continue;
+        changed = true;
+        nextApprovals[id] = { ...notice, missionId: resolvedMissionId };
+        if (
+          action.selectedMissionId &&
+          resolvedMissionId === action.selectedMissionId &&
+          !nextDrawerOpen
+        ) {
+          nextActiveId = id;
+          nextDrawerOpen = true;
+        }
+      }
+
+      if (!changed) {
+        return state;
+      }
+
+      return {
+        ...state,
+        pendingMicroApprovals: nextApprovals,
+        activeMicroApprovalId: nextActiveId,
+        isMicroApprovalDrawerOpen: nextDrawerOpen,
+      };
+    }
+
+    case "MICRO_APPROVAL_RESOLVED": {
+      if (!(action.approvalId in state.pendingMicroApprovals)) {
+        return state;
+      }
+      const { [action.approvalId]: _removed, ...remaining } = state.pendingMicroApprovals;
+      const isClosingActive = state.activeMicroApprovalId === action.approvalId;
+      return {
+        ...state,
+        pendingMicroApprovals: remaining,
+        activeMicroApprovalId: isClosingActive ? null : state.activeMicroApprovalId,
+        isMicroApprovalDrawerOpen: isClosingActive ? false : state.isMicroApprovalDrawerOpen,
+      };
+    }
   }
+}
+
+export function getPendingMicroApprovalsForMission(
+  pendingMicroApprovals: Record<string, PendingMicroApprovalNotice>,
+  missionId: string | null
+): PendingMicroApprovalNotice[] {
+  if (!missionId) return [];
+  return Object.values(pendingMicroApprovals).filter((a) => a.missionId === missionId);
+}
+
+export function getOtherMissionMicroApprovals(
+  pendingMicroApprovals: Record<string, PendingMicroApprovalNotice>,
+  selectedMissionId: string | null
+): PendingMicroApprovalNotice[] {
+  return Object.values(pendingMicroApprovals).filter(
+    (a) => a.missionId !== null && a.missionId !== selectedMissionId
+  );
+}
+
+export function getUnassignedMicroApprovals(
+  pendingMicroApprovals: Record<string, PendingMicroApprovalNotice>
+): PendingMicroApprovalNotice[] {
+  return Object.values(pendingMicroApprovals).filter((a) => a.missionId === null);
 }
 
 export type ClassifiedErrorKind = "unauthorized_401" | "forbidden_403" | "other";

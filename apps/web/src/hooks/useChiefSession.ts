@@ -8,6 +8,7 @@ import {
   createInitialSessionState,
   sessionReducer,
   sleepWithAbort,
+  type PendingMicroApprovalNotice,
 } from "../state/session";
 
 export interface UseChiefSessionOptions {
@@ -86,6 +87,47 @@ export function useChiefSession(options?: UseChiefSessionOptions) {
 
   const reconnectSse = useCallback(() => {
     forceReconnectRender();
+  }, []);
+
+  const notifyMicroApprovalPending = useCallback(
+    (approval: PendingMicroApprovalNotice, selectedMissionId: string | null) => {
+      dispatch({ type: "MICRO_APPROVAL_PENDING", approval, selectedMissionId });
+    },
+    []
+  );
+
+  const notifyMicroApprovalResolved = useCallback((approvalId: string) => {
+    dispatch({ type: "MICRO_APPROVAL_RESOLVED", approvalId });
+  }, []);
+
+  const notifySelectedMissionChanged = useCallback((selectedMissionId: string | null) => {
+    dispatch({ type: "SELECTED_MISSION_CHANGED", selectedMissionId });
+  }, []);
+
+  const notifyReconcileMicroApprovalMissions = useCallback(
+    (
+      missions: Array<{ id: string; tasks: Array<{ id: string }> }>,
+      selectedMissionId: string | null
+    ) => {
+      dispatch({ type: "MICRO_APPROVAL_RECONCILE_MISSIONS", missions, selectedMissionId });
+    },
+    []
+  );
+
+  const openMicroApprovalDrawer = useCallback(
+    (approvalId: string, selectedMissionId: string | null) => {
+      dispatch({
+        type: "MICRO_APPROVAL_DRAWER_SET_OPEN",
+        open: true,
+        approvalId,
+        selectedMissionId,
+      });
+    },
+    []
+  );
+
+  const closeMicroApprovalDrawer = useCallback(() => {
+    dispatch({ type: "MICRO_APPROVAL_DRAWER_SET_OPEN", open: false });
   }, []);
 
   // Authenticated SSE loop with bounded transient backoff and immediate 401/403 halt
@@ -193,5 +235,11 @@ export function useChiefSession(options?: UseChiefSessionOptions) {
     clearSessionToken,
     handleApiError,
     reconnectSse,
+    notifyMicroApprovalPending,
+    notifyMicroApprovalResolved,
+    notifySelectedMissionChanged,
+    notifyReconcileMicroApprovalMissions,
+    openMicroApprovalDrawer,
+    closeMicroApprovalDrawer,
   };
 }

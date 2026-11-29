@@ -1,11 +1,17 @@
 import type {
+  ApprovalRequest,
+  AuditLogEntry,
   ExecutionScope,
   Mission,
   MissionApprovalPayload,
   MissionDagResponse,
   PlannedTask,
+  Task,
+  TaskRetryRequest,
+  UncertainOutcomePayload,
 } from "@chief/types";
 import { ChiefApiError } from "../api/client";
+import type { PendingMicroApprovalNotice } from "./session";
 
 export interface TopologicalLevelGroup {
   levelIndex: number;
@@ -226,5 +232,545 @@ export function buildPlanApprovalPayload(input: {
     workspaceRoot,
     executionScope: input.executionScope,
     expectedPlanHash,
+  };
+}
+
+/**
+ * Fail-closed check for whether a mission currently has a pending micro-approval.
+ * Returns `undefined` when approvals have not finished loading or an unresolved
+ * notice (`missionId === null`) could still belong to this mission.
+ */
+export function resolveMissionPendingMicroApproval(input: {
+  mission: Mission | null;
+  approvals: ApprovalRequest[];
+  pendingMicroApprovals: Record<string, PendingMicroApprovalNotice>;
+  approvalsLoaded: boolean;
+}): boolean | undefined {
+  if (!input.mission) {
+    return undefined;
+  }
+  const taskIds = new Set(input.mission.tasks.map((t) => t.id));
+  const notices = Object.values(input.pendingMicroApprovals);
+  const hasMatchedNotice = notices.some(
+    (notice) => notice.missionId === input.mission!.id || taskIds.has(notice.taskId)
+  );
+  if (hasMatchedNotice) {
+    return true;
+  }
+  const hasUnresolvedNotice = notices.some((notice) => notice.missionId === null);
+  if (!input.approvalsLoaded || hasUnresolvedNotice) {
+    return undefined;
+  }
+  return input.approvals.some(
+    (a) => a.status === "PENDING" && taskIds.has(a.taskId)
+  );
+}
+
+/**
+ * Returns only the pending-approval notice IDs that existed when a `listApprovals()`
+ * request started and are absent from that request's response. Notices that arrived
+ * after the request started are never resolved by an older snapshot.
+ */
+export function getStaleResolvedApprovalIds(input: {
+  snapshotNoticeIds: ReadonlySet<string>;
+  fetchedApprovals: ApprovalRequest[];
+}): string[] {
+  const activeIds = new Set(input.fetchedApprovals.map((a) => a.id));
+  const resolved: string[] = [];
+  for (const id of input.snapshotNoticeIds) {
+    if (!activeIds.has(id)) {
+      resolved.push(id);
+    }
+  }
+  return resolved;
+}
+
+/**
+ * Resolves whether an in-flight re-plan completion should switch the active selection
+ * to the newly created mission. Returns `null` if the operator switched missions mid-flight.
+ */
+export function resolveReplanCompletionSelection(input: {
+  originMissionId: string;
+  currentSelectedMissionId: string | null;
+  newMissionId: string;
+}): string | null {
+  return input.currentSelectedMissionId === input.originMissionId
+    ? input.newMissionId
+    : null;
+}
+
+export const MICRO_APPROVAL_PREVIEW_CHARS = 500;
+
+/**
+ * Returns true when a mission was terminated by operator cancellation.
+ */
+export function isMissionCancelled(mission: Mission | null): boolean {
+  return Boolean(mission && mission.status === "FAILED" && mission.cancelledAt);
+}
+
+/**
+ * Checks whether an approved mission can be executed or resumed from the UI.
+ * Fail-closed on pending micro-approvals: `hasPendingMicroApproval` must be explicitly `false`,
+ * in addition to valid persisted approval metadata, non-cancelled state, a matching live DAG hash,
+ * and an accepted mission status (`PLANNING` or `WAITING_APPROVAL`).
+ */
+export function canExecuteMission(
+  mission: Mission | null,
+  dag: MissionDagResponse | null,
+  options?: {
+    isExecuting?: boolean;
+    isCancelling?: boolean;
+    hasPendingMicroApproval?: boolean;
+  }
+): boolean {
+  if (
+    !mission ||
+    options?.isExecuting ||
+    options?.isCancelling ||
+    options?.hasPendingMicroApproval !== false
+  ) {
+    return false;
+  }
+  if (mission.cancelledAt) {
+    return false;
+  }
+  if (mission.status !== "PLANNING" && mission.status !== "WAITING_APPROVAL") {
+    return false;
+  }
+  if (
+    !mission.approvedAt ||
+    !mission.planHash ||
+    !mission.workspaceRoot ||
+    !mission.executionScope ||
+    !mission.approvalAuditId ||
+    mission.tasks.length === 0
+  ) {
+    return false;
+  }
+  const matchedDag = resolveDagForMission(mission, dag);
+  return Boolean(matchedDag?.planHash && matchedDag.planHash === mission.planHash);
+}
+
+/**
+ * Checks whether an active mission can be cancelled by the operator.
+ */
+export function canCancelMission(
+  mission: Mission | null,
+  options?: { isCancelling?: boolean }
+): boolean {
+  if (!mission || options?.isCancelling || mission.cancelledAt) {
+    return false;
+  }
+  return mission.status === "EXECUTING" || mission.status === "WAITING_APPROVAL";
+}
+
+/**
+ * Builds a clean re-plan request from a cancelled mission's objective without
+ * carrying over approval metadata, planHash, workspaceRoot, or trust assumptions.
+ */
+export function buildReplanPayload(mission: Mission): { objective: string; title?: string } {
+  const objective = mission.objective.trim();
+  if (!objective) {
+    throw new Error("Mission objective is empty; cannot re-plan.");
+  }
+  const title = mission.title.trim();
+  return title ? { objective, title } : { objective };
+}
+
+/**
+ * Parses an UNCERTAIN_OUTCOME JSON errorMessage if present on a failed task.
+ */
+export function parseUncertainOutcome(task: Task): UncertainOutcomePayload | null {
+  if (!task.errorMessage || typeof task.errorMessage !== "string") {
+    return null;
+  }
+  const trimmed = task.errorMessage.trim();
+  if (!trimmed.startsWith("{")) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || parsed.code !== "UNCERTAIN_OUTCOME") {
+      return null;
+    }
+    return {
+      code: "UNCERTAIN_OUTCOME",
+      reason:
+        typeof parsed.reason === "string"
+          ? parsed.reason
+          : "Task interrupted with uncertain workspace side effects.",
+      interruptedAt:
+        typeof parsed.interruptedAt === "string"
+          ? parsed.interruptedAt
+          : typeof parsed.abortedAt === "string"
+          ? parsed.abortedAt
+          : "",
+      sideEffectType:
+        typeof parsed.sideEffectType === "string" ? parsed.sideEffectType : "unknown",
+      requiresManualReconciliation: Boolean(parsed.requiresManualReconciliation ?? true),
+      toolName: typeof parsed.toolName === "string" ? parsed.toolName : undefined,
+      targetPathOrCommand:
+        typeof parsed.targetPathOrCommand === "string"
+          ? parsed.targetPathOrCommand
+          : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function isUncertainOutcome(task: Task): boolean {
+  return parseUncertainOutcome(task) !== null;
+}
+
+/**
+ * Cancelled missions remain terminal; only failed tasks on non-cancelled missions are retryable.
+ */
+export function canRetryTask(task: Task, mission?: Mission | null): boolean {
+  if (task.status !== "FAILED") {
+    return false;
+  }
+  if (mission && isMissionCancelled(mission)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Builds the TaskRetryRequest payload, enforcing all three backend acknowledgments for UNCERTAIN_OUTCOME.
+ */
+export function buildRetryPayload(
+  task: Task,
+  acknowledgment: {
+    confirmed: boolean;
+    acknowledgedTaskId?: string;
+    acknowledgedUncertainSideEffects?: boolean;
+  }
+): TaskRetryRequest {
+  if (task.status !== "FAILED") {
+    throw new Error(`Task '${task.id}' is in '${task.status}' status and cannot be retried.`);
+  }
+  if (!acknowledgment.confirmed) {
+    throw new Error("Explicit retry confirmation is required.");
+  }
+
+  if (isUncertainOutcome(task)) {
+    if (
+      !acknowledgment.acknowledgedUncertainSideEffects ||
+      acknowledgment.acknowledgedTaskId !== task.id
+    ) {
+      throw new Error(
+        "UNCERTAIN_OUTCOME retry requires manual workspace inspection and all three explicit acknowledgments."
+      );
+    }
+    return {
+      confirmed: true,
+      acknowledgedTaskId: task.id,
+      acknowledgedUncertainSideEffects: true,
+    };
+  }
+
+  return { confirmed: true };
+}
+
+/**
+ * Determines whether the UI may automatically invoke /execute after a task retry.
+ * Fail-closed: requires explicit `hasPendingMicroApproval === false` and
+ * `isWorkspaceTrusted === true`, in addition to `!wasUncertain`, non-cancelled
+ * `PLANNING` state, no `WAITING_APPROVAL` tasks, intact approval metadata, and
+ * a matching live DAG plan hash.
+ */
+export function canAutoResumeAfterRetry(input: {
+  mission: Mission | null;
+  dag: MissionDagResponse | null;
+  wasUncertain: boolean;
+  hasPendingMicroApproval?: boolean;
+  isWorkspaceTrusted?: boolean;
+}): boolean {
+  if (
+    input.wasUncertain ||
+    !input.mission ||
+    input.hasPendingMicroApproval !== false ||
+    input.isWorkspaceTrusted !== true
+  ) {
+    return false;
+  }
+  if (input.mission.cancelledAt) {
+    return false;
+  }
+  if (input.mission.status !== "PLANNING") {
+    return false;
+  }
+  if (input.mission.tasks.some((t) => t.status === "WAITING_APPROVAL")) {
+    return false;
+  }
+  if (
+    !input.mission.approvedAt ||
+    !input.mission.planHash ||
+    !input.mission.workspaceRoot ||
+    !input.mission.executionScope ||
+    !input.mission.approvalAuditId
+  ) {
+    return false;
+  }
+  const matchedDag = resolveDagForMission(input.mission, input.dag);
+  return Boolean(matchedDag?.planHash && matchedDag.planHash === input.mission.planHash);
+}
+
+/**
+ * Truncates long micro-approval payloads for initial review while preserving full-payload expandability.
+ */
+export function formatApprovalPayloadPreview(
+  payload: string,
+  maxChars = MICRO_APPROVAL_PREVIEW_CHARS
+): { preview: string; isTruncated: boolean } {
+  if (payload.length <= maxChars) {
+    return { preview: payload, isTruncated: false };
+  }
+  return {
+    preview: payload.slice(0, maxChars),
+    isTruncated: true,
+  };
+}
+
+export type MicroApprovalLifecycleStatus =
+  | "pending"
+  | "expired"
+  | "resolved"
+  | "unavailable";
+
+export function hasValidApprovalPayload(approval: ApprovalRequest | null): boolean {
+  return Boolean(approval && typeof approval.payload === "string" && approval.payload.length > 0);
+}
+
+export function getMicroApprovalLifecycleStatus(
+  approval: ApprovalRequest | null,
+  nowMs = Date.now()
+): MicroApprovalLifecycleStatus {
+  if (!approval) {
+    return "unavailable";
+  }
+  if (approval.status !== "PENDING") {
+    return "resolved";
+  }
+  const expiresAtMs = new Date(approval.expiresAt).getTime();
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
+    return "expired";
+  }
+  return "pending";
+}
+
+function isApprovalActive(approval: ApprovalRequest | null, nowMs = Date.now()): boolean {
+  return getMicroApprovalLifecycleStatus(approval, nowMs) === "pending";
+}
+
+/**
+ * Approve requires an active PENDING request, non-empty payload, and explicit full-payload review confirmation.
+ */
+export function canApproveMicroApproval(input: {
+  approval: ApprovalRequest | null;
+  fullPayloadReviewed: boolean;
+  isSubmitting?: boolean;
+  nowMs?: number;
+}): boolean {
+  if (
+    input.isSubmitting ||
+    !input.fullPayloadReviewed ||
+    !hasValidApprovalPayload(input.approval)
+  ) {
+    return false;
+  }
+  return isApprovalActive(input.approval, input.nowMs);
+}
+
+/**
+ * Reject remains available for any active PENDING request without requiring full-payload review.
+ */
+export function canRejectMicroApproval(input: {
+  approval: ApprovalRequest | null;
+  isSubmitting?: boolean;
+  nowMs?: number;
+}): boolean {
+  if (input.isSubmitting) {
+    return false;
+  }
+  return isApprovalActive(input.approval, input.nowMs);
+}
+
+/**
+ * Builds the /api/approvals/:id/respond body, binding expectedPayload on approval.
+ */
+export function buildMicroApprovalDecisionPayload(input: {
+  decision: "APPROVED" | "REJECTED";
+  approval: ApprovalRequest;
+  fullPayloadReviewed: boolean;
+}): { decision: "APPROVED" | "REJECTED"; expectedPayload?: string } {
+  if (input.decision === "APPROVED") {
+    if (!hasValidApprovalPayload(input.approval)) {
+      throw new Error("Full approval payload is unavailable; cannot approve.");
+    }
+    if (!input.fullPayloadReviewed) {
+      throw new Error("Operator must confirm full payload review before approving.");
+    }
+    return {
+      decision: "APPROVED",
+      expectedPayload: input.approval.payload,
+    };
+  }
+  return { decision: "REJECTED" };
+}
+
+/**
+ * Detects stale/expired/already-resolved approval errors so the UI can clear stale pending state.
+ */
+export function isStaleApprovalDecisionError(err: unknown): boolean {
+  if (err instanceof ChiefApiError) {
+    if (err.status === 404) return true;
+    const msg = err.message.toLowerCase();
+    return (
+      msg.includes("expired") ||
+      msg.includes("cannot be resolved") ||
+      msg.includes("already consumed") ||
+      msg.includes("not found")
+    );
+  }
+  return false;
+}
+
+/**
+ * Returns whether an in-flight approval decision's feedback belongs to the currently selected mission.
+ */
+export function shouldApplyApprovalDecisionFeedback(input: {
+  originMissionId: string | null;
+  currentSelectedMissionId: string | null;
+}): boolean {
+  return Boolean(
+    input.originMissionId && input.currentSelectedMissionId === input.originMissionId
+  );
+}
+
+export const MAX_AUDIT_METADATA_PREVIEW_CHARS = 300;
+
+const SENSITIVE_AUDIT_KEYS = new Set([
+  "credentialSessionRef",
+  "token",
+  "secret",
+  "password",
+  "authorization",
+  "apiKey",
+  "api_key",
+  "hmac",
+]);
+
+function redactObjectKeys(value: unknown): unknown {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(redactObjectKeys);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_AUDIT_KEYS.has(k)) {
+      out[k] = "[REDACTED]";
+    } else {
+      out[k] = redactObjectKeys(v);
+    }
+  }
+  return out;
+}
+
+/**
+ * Strictly filters audit entries to those explicitly matching missionId.
+ * Prevents global/system or cross-mission entries from appearing in a mission-scoped drawer.
+ */
+export function filterAuditLogsForMission(
+  logs: AuditLogEntry[],
+  missionId: string | null
+): AuditLogEntry[] {
+  if (!missionId) {
+    return [];
+  }
+  return logs.filter((entry) => entry.missionId === missionId);
+}
+
+/**
+ * Extracts an explicit operator actor from structured audit metadata when present.
+ * Returns null if no reliable actor field is present (never fabricates an actor).
+ */
+export function extractAuditActor(entry: AuditLogEntry): string | null {
+  if (!entry.outputSummary || !entry.outputSummary.trim().startsWith("{")) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(entry.outputSummary) as Record<string, unknown>;
+    if (typeof parsed.approvedBy === "string" && parsed.approvedBy.trim()) {
+      return parsed.approvedBy.trim();
+    }
+    if (typeof parsed.operatorSubject === "string" && parsed.operatorSubject.trim()) {
+      return parsed.operatorSubject.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Sanitizes audit text/JSON metadata for safe plain-text rendering, redacting sensitive keys
+ * and token patterns as defense-in-depth beyond server-side AuditLogger redaction.
+ */
+export function sanitizeAuditMetadataText(raw: string | undefined | null): string | null {
+  if (!raw || typeof raw !== "string") {
+    return null;
+  }
+  let text = raw.trim();
+  if (!text) {
+    return null;
+  }
+  if (text.startsWith("{") || text.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(text);
+      text = JSON.stringify(redactObjectKeys(parsed), null, 2);
+    } catch {
+      // Keep raw string for regex redaction below
+    }
+  }
+  text = text
+    .replace(/\b(Bearer\s+)[A-Za-z0-9_\-\.]{8,}/gi, "$1[REDACTED_BEARER_TOKEN]")
+    .replace(/\bey[A-Za-z0-9_\-]{15,}\.[A-Za-z0-9_\-]{15,}\.[A-Za-z0-9_\-]{15,}\b/g, "[REDACTED_JWT]");
+  return text;
+}
+
+export function formatAuditTextPreview(
+  text: string,
+  maxChars = MAX_AUDIT_METADATA_PREVIEW_CHARS
+): { preview: string; isTruncated: boolean } {
+  if (text.length <= maxChars) {
+    return { preview: text, isTruncated: false };
+  }
+  return {
+    preview: text.slice(0, maxChars),
+    isTruncated: true,
+  };
+}
+
+export function classifyAuditLoadError(err: unknown): {
+  kind: "unauthorized" | "error";
+  message: string;
+} {
+  if (err instanceof ChiefApiError) {
+    if (err.status === 401 || err.status === 403) {
+      return {
+        kind: "unauthorized",
+        message: err.message || `Not authorized to view audit logs (HTTP ${err.status}).`,
+      };
+    }
+    return { kind: "error", message: err.message };
+  }
+  return {
+    kind: "error",
+    message: err instanceof Error ? err.message : String(err),
   };
 }

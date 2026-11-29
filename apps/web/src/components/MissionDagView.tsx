@@ -1,5 +1,6 @@
-import type { Mission, MissionDagResponse } from "@chief/types";
+import type { Mission, MissionDagResponse, Task, TaskRetryRequest } from "@chief/types";
 import { groupTasksByTopologicalLevels, resolveDagForMission } from "../state/missionControl";
+import { TaskRow } from "./TaskRow";
 
 export interface MissionDagViewProps {
   mission: Mission;
@@ -7,6 +8,11 @@ export interface MissionDagViewProps {
   isLoading: boolean;
   error: string | null;
   onRefreshDag: () => void;
+  retryingTaskId?: string | null;
+  isMissionActionInFlight?: boolean;
+  retrySuccessMessage?: string | null;
+  retryError?: string | null;
+  onRetryTask?: (task: Task, payload: TaskRetryRequest) => Promise<void>;
 }
 
 export function MissionDagView({
@@ -15,10 +21,15 @@ export function MissionDagView({
   isLoading,
   error,
   onRefreshDag,
+  retryingTaskId = null,
+  isMissionActionInFlight = false,
+  retrySuccessMessage = null,
+  retryError = null,
+  onRetryTask,
 }: MissionDagViewProps) {
   const matchedDag = resolveDagForMission(mission, dag);
   const levels = matchedDag ? groupTasksByTopologicalLevels(matchedDag) : [];
-  const taskStatusById = new Map(mission.tasks.map((t) => [t.id, t.status]));
+  const runtimeTaskById = new Map(mission.tasks.map((t) => [t.id, t]));
   const isApproved = Boolean(mission.approvedAt && mission.planHash);
 
   return (
@@ -69,6 +80,26 @@ export function MissionDagView({
         </div>
       )}
 
+      {retrySuccessMessage && (
+        <div
+          className="alert-box"
+          style={{
+            marginBottom: "0.75rem",
+            backgroundColor: "rgba(16, 185, 129, 0.14)",
+            border: "1px solid var(--accent-green)",
+            color: "var(--accent-green)",
+          }}
+        >
+          {retrySuccessMessage}
+        </div>
+      )}
+
+      {retryError && (
+        <div className="alert-box error" style={{ marginBottom: "0.75rem" }}>
+          <strong>Task Retry Failed:</strong> {retryError}
+        </div>
+      )}
+
       {/* Plan Hash & Approval Metadata */}
       <div className="meta-grid" style={{ marginTop: 0, marginBottom: "0.85rem" }}>
         <div className="meta-item">
@@ -109,8 +140,8 @@ export function MissionDagView({
 
       {isApproved && (
         <p style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginBottom: "0.75rem" }}>
-          Plan is approved and cryptographically bound. Controlled execution, cancellation, and
-          task retry controls will be enabled in Stage 5.3.
+          Plan is approved and cryptographically bound. Execution, cancellation, and task retry
+          controls are active; micro-approval decision and audit drawers arrive in Stage 5.3-D/E.
         </p>
       )}
 
@@ -120,57 +151,24 @@ export function MissionDagView({
             <div key={group.levelIndex} className="dag-level-column">
               <div className="dag-level-header">Stage Level {group.levelIndex + 1}</div>
               <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
-                {group.tasks.map((task) => (
-                  <div key={task.id} className="dag-node-card">
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        gap: "0.35rem",
-                      }}
-                    >
-                      <span
-                        style={{
-                          fontSize: "0.72rem",
-                          fontWeight: 700,
-                          color: "var(--accent-cyan)",
-                        }}
-                      >
-                        [{task.agentRole.toUpperCase()}]
-                      </span>
-                      <span
-                        className="status-badge checking"
-                        style={{ fontSize: "0.68rem", padding: "0.1rem 0.4rem" }}
-                      >
-                        {taskStatusById.get(task.id) ?? "PENDING"}
-                      </span>
-                    </div>
-                    <div style={{ fontWeight: 600, fontSize: "0.83rem", marginTop: "0.25rem" }}>
-                      {task.title}
-                    </div>
-                    <div style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginTop: "0.2rem" }}>
-                      {task.description}
-                    </div>
-                    {task.dependencies.length > 0 && (
-                      <div
-                        style={{
-                          fontSize: "0.7rem",
-                          color: "var(--accent-amber)",
-                          marginTop: "0.3rem",
-                          fontFamily: "monospace",
-                        }}
-                      >
-                        Depends on: {task.dependencies.join(", ")}
-                      </div>
-                    )}
-                    {task.expectedOutput && (
-                      <div style={{ fontSize: "0.7rem", color: "var(--text-muted)", marginTop: "0.25rem" }}>
-                        Target: {task.expectedOutput}
-                      </div>
-                    )}
-                  </div>
-                ))}
+                {group.tasks.map((task) => {
+                  const runtimeTask = runtimeTaskById.get(task.id);
+                  const isThisRetrying = retryingTaskId === task.id;
+                  const isOtherBusy =
+                    isMissionActionInFlight ||
+                    (retryingTaskId !== null && retryingTaskId !== task.id);
+                  return (
+                    <TaskRow
+                      key={task.id}
+                      plannedTask={task}
+                      runtimeTask={runtimeTask}
+                      mission={mission}
+                      isRetrying={isThisRetrying}
+                      isBusyWithOtherAction={isOtherBusy}
+                      onRetryTask={onRetryTask}
+                    />
+                  );
+                })}
               </div>
             </div>
           ))}

@@ -4,7 +4,10 @@ import type {
   Mission,
   MissionApprovalPayload,
   MissionDagResponse,
+  Task,
+  TaskRetryRequest,
   ApprovalRequest,
+  AuditLogEntry,
   Conversation,
   ConversationWithMessages,
   MemoryItem,
@@ -19,8 +22,35 @@ import { AuthBanner } from "./components/AuthBanner";
 import { WorkspaceTrustPanel } from "./components/WorkspaceTrustPanel";
 import { MissionDagView } from "./components/MissionDagView";
 import { PlanApprovalCard } from "./components/PlanApprovalCard";
-import { isPlannedMission, createLatestRequestGuard, resolveDagForMission, resolveEffectiveMission } from "./state/missionControl";
-import { getCredentialSessionKey, shouldClearAuthenticatedData } from "./state/session";
+import { MissionExecutePanel } from "./components/MissionExecutePanel";
+import { MicroApprovalDrawer } from "./components/MicroApprovalDrawer";
+import { AuditDrawer } from "./components/AuditDrawer";
+import {
+  buildMicroApprovalDecisionPayload,
+  buildReplanPayload,
+  canAutoResumeAfterRetry,
+  canCancelMission,
+  canExecuteMission,
+  classifyAuditLoadError,
+  createLatestRequestGuard,
+  filterAuditLogsForMission,
+  getStaleResolvedApprovalIds,
+  isPlannedMission,
+  isStaleApprovalDecisionError,
+  isUncertainOutcome,
+  resolveDagForMission,
+  resolveEffectiveMission,
+  resolveMissionPendingMicroApproval,
+  resolveReplanCompletionSelection,
+  shouldApplyApprovalDecisionFeedback,
+} from "./state/missionControl";
+import {
+  getCredentialSessionKey,
+  getOtherMissionMicroApprovals,
+  getPendingMicroApprovalsForMission,
+  getUnassignedMicroApprovals,
+  shouldClearAuthenticatedData,
+} from "./state/session";
 
 type ConnectionState = "checking" | "connected" | "disconnected";
 
@@ -99,6 +129,30 @@ export default function App() {
 
   // Approvals state (Milestone 3 runtime approvals)
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [approvalsLoaded, setApprovalsLoaded] = useState(false);
+
+  // Stage 5.3-B execution, cancellation, and re-plan state
+  const [executingMissionId, setExecutingMissionId] = useState<string | null>(null);
+  const [cancellingMissionId, setCancellingMissionId] = useState<string | null>(null);
+  const [replanningMissionId, setReplanningMissionId] = useState<string | null>(null);
+  const [executeSuccessMessage, setExecuteSuccessMessage] = useState<string | null>(null);
+  const [executeError, setExecuteError] = useState<string | null>(null);
+  const [cancelSuccessMessage, setCancelSuccessMessage] = useState<string | null>(null);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+  const [replanError, setReplanError] = useState<string | null>(null);
+  const [retryingTaskId, setRetryingTaskId] = useState<string | null>(null);
+  const [retrySuccessMessage, setRetrySuccessMessage] = useState<string | null>(null);
+  const [retryError, setRetryError] = useState<string | null>(null);
+  const [respondingApprovalId, setRespondingApprovalId] = useState<string | null>(null);
+  const [approvalDecisionSuccess, setApprovalDecisionSuccess] = useState<string | null>(null);
+  const [approvalDecisionError, setApprovalDecisionError] = useState<string | null>(null);
+
+  // Stage 5.3-E per-mission audit drawer state
+  const [isAuditDrawerOpen, setIsAuditDrawerOpen] = useState(false);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [isLoadingAuditLogs, setIsLoadingAuditLogs] = useState(false);
+  const [auditLogsError, setAuditLogsError] = useState<string | null>(null);
+  const [auditLogsUnauthorized, setAuditLogsUnauthorized] = useState(false);
 
   // Conversations & Memories state (Phase 4.2)
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -118,17 +172,34 @@ export default function App() {
 
   const sseRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dagGuardRef = useRef(createLatestRequestGuard());
+  const approvalsGuardRef = useRef(createLatestRequestGuard());
+  const auditGuardRef = useRef(createLatestRequestGuard());
   const effectiveMissionIdRef = useRef<string | null>(null);
   const activeConversationIdRef = useRef<string | null>(null);
   const lastCredentialKeyRef = useRef<string | null>(null);
+  const missionsRef = useRef<Mission[]>([]);
+  const executeActionLockRef = useRef<string | null>(null);
+  const cancelActionLockRef = useRef<string | null>(null);
+  const replanActionLockRef = useRef<string | null>(null);
+  const retryActionLockRef = useRef<string | null>(null);
+  const approvalDecisionLockRef = useRef<string | null>(null);
 
   const effectiveMission = resolveEffectiveMission(missions, selectedMissionId);
   const effectiveMissionId = effectiveMission?.id ?? null;
   effectiveMissionIdRef.current = effectiveMissionId;
   activeConversationIdRef.current = activeConversationId;
+  missionsRef.current = missions;
 
   const clientRef = useRef<ChiefApiClient | null>(null);
   const handleErrorRef = useRef<(err: unknown) => string>(() => "");
+  const notifyMicroApprovalPendingRef = useRef<
+    (approval: Parameters<ReturnType<typeof useChiefSession>["notifyMicroApprovalPending"]>[0], selectedMissionId: string | null) => void
+  >(() => {});
+  const notifyMicroApprovalResolvedRef = useRef<(approvalId: string) => void>(() => {});
+  const notifyReconcileMicroApprovalMissionsRef = useRef<
+    (missions: Mission[], selectedMissionId: string | null) => void
+  >(() => {});
+  const pendingMicroApprovalsRef = useRef<ReturnType<typeof useChiefSession>["session"]["pendingMicroApprovals"]>({});
 
   const clearAuthenticatedData = useCallback(() => {
     if (sseRefreshTimerRef.current !== null) {
@@ -136,6 +207,8 @@ export default function App() {
       sseRefreshTimerRef.current = null;
     }
     dagGuardRef.current.invalidate();
+    approvalsGuardRef.current.invalidate();
+    auditGuardRef.current.invalidate();
     setMissions([]);
     setSelectedMissionId(null);
     setSelectedDag(null);
@@ -143,6 +216,32 @@ export default function App() {
     setDagError(null);
     setMissionError(null);
     setApprovals([]);
+    setApprovalsLoaded(false);
+    setExecutingMissionId(null);
+    setCancellingMissionId(null);
+    setReplanningMissionId(null);
+    executeActionLockRef.current = null;
+    cancelActionLockRef.current = null;
+    replanActionLockRef.current = null;
+    retryActionLockRef.current = null;
+    approvalDecisionLockRef.current = null;
+    setExecuteSuccessMessage(null);
+    setExecuteError(null);
+    setCancelSuccessMessage(null);
+    setCancelError(null);
+    setReplanError(null);
+    setRetryingTaskId(null);
+    setRetrySuccessMessage(null);
+    setRetryError(null);
+    setRespondingApprovalId(null);
+    setApprovalDecisionSuccess(null);
+    setApprovalDecisionError(null);
+    auditGuardRef.current.invalidate();
+    setIsAuditDrawerOpen(false);
+    setAuditLogs([]);
+    setIsLoadingAuditLogs(false);
+    setAuditLogsError(null);
+    setAuditLogsUnauthorized(false);
     setTrustedWorkspaces([]);
     setApprovalWorkspaceRoot("");
     setTrustCheckResult(null);
@@ -167,6 +266,7 @@ export default function App() {
       if (nextId !== effectiveMissionIdRef.current) {
         setSelectedMissionId(nextId);
       }
+      notifyReconcileMicroApprovalMissionsRef.current(data, nextId);
     } catch (err) {
       setMissionError(handleErrorRef.current(err));
     }
@@ -199,10 +299,25 @@ export default function App() {
   const loadApprovals = useCallback(async () => {
     const api = clientRef.current;
     if (!api || !api.getAuth()) return;
+    const seq = approvalsGuardRef.current.next();
+    const snapshotNoticeIds = new Set(Object.keys(pendingMicroApprovalsRef.current));
     try {
       const data = await api.listApprovals();
+      if (!approvalsGuardRef.current.isCurrent(seq)) {
+        return;
+      }
       setApprovals(data);
+      setApprovalsLoaded(true);
+      for (const approvalId of getStaleResolvedApprovalIds({
+        snapshotNoticeIds,
+        fetchedApprovals: data,
+      })) {
+        notifyMicroApprovalResolvedRef.current(approvalId);
+      }
     } catch (err) {
+      if (!approvalsGuardRef.current.isCurrent(seq)) {
+        return;
+      }
       handleErrorRef.current(err);
     }
   }, []);
@@ -219,8 +334,54 @@ export default function App() {
     }
   }, []);
 
+  const loadAuditLogs = useCallback(async (missionId: string) => {
+    const api = clientRef.current;
+    if (!api || !api.getAuth()) return;
+    const seq = auditGuardRef.current.next();
+    setIsLoadingAuditLogs(true);
+    setAuditLogsError(null);
+    setAuditLogsUnauthorized(false);
+    try {
+      const data = await api.listAuditLogs({ missionId });
+      if (!auditGuardRef.current.isCurrent(seq) || effectiveMissionIdRef.current !== missionId) {
+        return;
+      }
+      setAuditLogs(filterAuditLogsForMission(data, missionId));
+    } catch (err) {
+      if (!auditGuardRef.current.isCurrent(seq) || effectiveMissionIdRef.current !== missionId) {
+        return;
+      }
+      handleErrorRef.current(err);
+      const classified = classifyAuditLoadError(err);
+      setAuditLogsUnauthorized(classified.kind === "unauthorized");
+      setAuditLogsError(classified.message);
+    } finally {
+      if (auditGuardRef.current.isCurrent(seq) && effectiveMissionIdRef.current === missionId) {
+        setIsLoadingAuditLogs(false);
+      }
+    }
+  }, []);
+
   const handleServerEvent = useCallback(
-    (_event: ChiefServerEvent) => {
+    (event: ChiefServerEvent) => {
+      if (event.type === "approval_required") {
+        const matchedMission = missionsRef.current.find((m) =>
+          m.tasks.some((t) => t.id === event.taskId)
+        );
+        notifyMicroApprovalPendingRef.current(
+          {
+            approvalId: event.approvalId,
+            taskId: event.taskId,
+            missionId: matchedMission?.id ?? null,
+            actionType: event.actionType,
+            description: event.description,
+            riskLevel: event.riskLevel,
+            timestamp: event.timestamp,
+          },
+          effectiveMissionIdRef.current
+        );
+      }
+
       if (sseRefreshTimerRef.current !== null) {
         clearTimeout(sseRefreshTimerRef.current);
       }
@@ -244,10 +405,20 @@ export default function App() {
     clearSessionToken,
     handleApiError,
     reconnectSse,
+    notifyMicroApprovalPending,
+    notifyMicroApprovalResolved,
+    notifySelectedMissionChanged,
+    notifyReconcileMicroApprovalMissions,
+    openMicroApprovalDrawer,
+    closeMicroApprovalDrawer,
   } = useChiefSession({ onServerEvent: handleServerEvent });
 
   clientRef.current = client;
   handleErrorRef.current = handleApiError;
+  notifyMicroApprovalPendingRef.current = notifyMicroApprovalPending;
+  notifyMicroApprovalResolvedRef.current = notifyMicroApprovalResolved;
+  notifyReconcileMicroApprovalMissionsRef.current = notifyReconcileMicroApprovalMissions;
+  pendingMicroApprovalsRef.current = session.pendingMicroApprovals;
 
   useEffect(() => {
     return () => {
@@ -360,8 +531,24 @@ export default function App() {
     }
   }, [activeConversationId, session.authStatus, loadActiveConversation]);
 
-  // Immediately clear stale DAG when active mission changes, then load DAG for effectiveMissionId
+  // Immediately clear stale DAG & execution feedback when active mission changes, and enforce mission-scoped drawer
   useEffect(() => {
+    notifySelectedMissionChanged(effectiveMissionId);
+    setExecuteSuccessMessage(null);
+    setExecuteError(null);
+    setCancelSuccessMessage(null);
+    setCancelError(null);
+    setReplanError(null);
+    setRetrySuccessMessage(null);
+    setRetryError(null);
+    setApprovalDecisionSuccess(null);
+    setApprovalDecisionError(null);
+    auditGuardRef.current.invalidate();
+    setIsAuditDrawerOpen(false);
+    setAuditLogs([]);
+    setIsLoadingAuditLogs(false);
+    setAuditLogsError(null);
+    setAuditLogsUnauthorized(false);
     dagGuardRef.current.invalidate();
     setSelectedDag(null);
     setDagError(null);
@@ -370,7 +557,7 @@ export default function App() {
     } else {
       setIsLoadingDag(false);
     }
-  }, [effectiveMissionId, session.authStatus, loadMissionDag]);
+  }, [effectiveMissionId, session.authStatus, loadMissionDag, notifySelectedMissionChanged]);
 
   // Conversation handlers
   const handleCreateConversation = async () => {
@@ -561,16 +748,338 @@ export default function App() {
     }
   };
 
-  // Pending Security Approval Response
-  const handleRespondApproval = async (approvalId: string, decision: "APPROVED" | "REJECTED") => {
-    setMissionError(null);
-    try {
-      await client.respondApproval(approvalId, { decision });
-      await loadApprovals();
-      await loadMissions();
-    } catch (err) {
-      setMissionError(handleApiError(err));
+  // Stage 5.3-B: Controlled Mission Execution
+  const handleExecuteMission = async (missionId: string) => {
+    const targetMission = missions.find((m) => m.id === missionId) ?? null;
+    const pendingFlag = resolveMissionPendingMicroApproval({
+      mission: targetMission,
+      approvals,
+      pendingMicroApprovals: session.pendingMicroApprovals,
+      approvalsLoaded,
+    });
+    if (
+      executeActionLockRef.current !== null ||
+      !canExecuteMission(targetMission, resolveDagForMission(targetMission, selectedDag), {
+        isExecuting: executingMissionId !== null,
+        isCancelling: cancellingMissionId !== null,
+        hasPendingMicroApproval: pendingFlag,
+      })
+    ) {
+      return;
     }
+
+    executeActionLockRef.current = missionId;
+    setExecutingMissionId(missionId);
+    setExecuteSuccessMessage(null);
+    setExecuteError(null);
+    setCancelSuccessMessage(null);
+    setCancelError(null);
+    try {
+      const updated = await client.executeMission(missionId);
+      await Promise.all([loadMissions(), loadApprovals(), loadMissionDag(missionId)]);
+      if (effectiveMissionIdRef.current === missionId) {
+        if (updated.status === "COMPLETED") {
+          setExecuteSuccessMessage("Mission execution completed.");
+        } else if (updated.status === "WAITING_APPROVAL") {
+          setExecuteSuccessMessage("Execution paused: pending micro-approval required.");
+        } else if (updated.status === "EXECUTING") {
+          setExecuteSuccessMessage("Mission execution is in progress.");
+        } else if (updated.status === "FAILED") {
+          setExecuteError(updated.failureReason ?? "Mission execution failed.");
+        }
+      }
+    } catch (err) {
+      const message = handleApiError(err);
+      if (effectiveMissionIdRef.current === missionId) {
+        setExecuteError(message);
+      }
+      await Promise.all([loadMissions(), loadApprovals(), loadMissionDag(missionId)]);
+    } finally {
+      executeActionLockRef.current = null;
+      setExecutingMissionId(null);
+    }
+  };
+
+  // Stage 5.3-B: Mission Cancellation
+  const handleCancelMission = async (missionId: string) => {
+    const targetMission = missions.find((m) => m.id === missionId) ?? null;
+    if (
+      cancelActionLockRef.current !== null ||
+      !canCancelMission(targetMission, { isCancelling: cancellingMissionId !== null })
+    ) {
+      return;
+    }
+
+    cancelActionLockRef.current = missionId;
+    setCancellingMissionId(missionId);
+    setCancelSuccessMessage(null);
+    setCancelError(null);
+    try {
+      await client.cancelMission(missionId);
+      await Promise.all([loadMissions(), loadApprovals(), loadMissionDag(missionId)]);
+      if (effectiveMissionIdRef.current === missionId) {
+        setCancelSuccessMessage(
+          "Mission cancelled (terminal). Inspect the workspace if any mutating task was in-flight."
+        );
+      }
+    } catch (err) {
+      const message = handleApiError(err);
+      if (effectiveMissionIdRef.current === missionId) {
+        setCancelError(message);
+      }
+      await Promise.all([loadMissions(), loadApprovals(), loadMissionDag(missionId)]);
+    } finally {
+      cancelActionLockRef.current = null;
+      setCancellingMissionId(null);
+    }
+  };
+
+  // Stage 5.3-B: Re-plan cancelled mission with same objective (no approval/trust carry-over, no auto-execute)
+  const handleReplanMission = async (mission: Mission) => {
+    if (replanActionLockRef.current !== null) {
+      return;
+    }
+
+    const originMissionId = mission.id;
+    replanActionLockRef.current = originMissionId;
+    setReplanningMissionId(originMissionId);
+    setReplanError(null);
+    try {
+      const payload = buildReplanPayload(mission);
+      const res = await client.planMission(payload);
+      await loadMissions();
+      const nextSelection = resolveReplanCompletionSelection({
+        originMissionId,
+        currentSelectedMissionId: effectiveMissionIdRef.current,
+        newMissionId: res.mission.id,
+      });
+      if (nextSelection) {
+        setSelectedMissionId(nextSelection);
+      }
+    } catch (err) {
+      const message = handleApiError(err);
+      if (effectiveMissionIdRef.current === originMissionId) {
+        setReplanError(message);
+      }
+    } finally {
+      replanActionLockRef.current = null;
+      setReplanningMissionId(null);
+    }
+  };
+
+  // Stage 5.3-C: Safe Task Retry + Conditional Auto-Resume
+  const handleRetryTask = async (task: Task, payload: TaskRetryRequest) => {
+    if (
+      retryActionLockRef.current !== null ||
+      executeActionLockRef.current !== null ||
+      cancelActionLockRef.current !== null
+    ) {
+      return;
+    }
+
+    const originMissionId = task.missionId;
+    const wasUncertain = isUncertainOutcome(task);
+    retryActionLockRef.current = task.id;
+    setRetryingTaskId(task.id);
+    setRetrySuccessMessage(null);
+    setRetryError(null);
+    setExecuteSuccessMessage(null);
+    setExecuteError(null);
+
+    try {
+      await client.retryTask(task.id, payload);
+
+      const [freshMission, freshDag, freshApprovals, freshTrustList] = await Promise.all([
+        client.getMission(originMissionId),
+        client.getMissionDag(originMissionId),
+        client.listApprovals(),
+        client.listTrustedWorkspaces(),
+        loadMissions(),
+      ]);
+
+      setApprovals(freshApprovals);
+      setApprovalsLoaded(true);
+      setTrustedWorkspaces(freshTrustList.workspaces);
+      if (effectiveMissionIdRef.current === originMissionId) {
+        setSelectedDag(freshDag);
+      }
+
+      const isWorkspaceTrusted = Boolean(
+        freshMission.workspaceRoot &&
+          freshTrustList.workspaces.some((w) => w.canonicalPath === freshMission.workspaceRoot)
+      );
+      const pendingFlag = resolveMissionPendingMicroApproval({
+        mission: freshMission,
+        approvals: freshApprovals,
+        pendingMicroApprovals: pendingMicroApprovalsRef.current,
+        approvalsLoaded: true,
+      });
+
+      const shouldAutoResume = canAutoResumeAfterRetry({
+        mission: freshMission,
+        dag: freshDag,
+        wasUncertain,
+        hasPendingMicroApproval: pendingFlag,
+        isWorkspaceTrusted,
+      });
+
+      if (!shouldAutoResume) {
+        if (effectiveMissionIdRef.current === originMissionId) {
+          setRetrySuccessMessage(
+            wasUncertain
+              ? "Task reset to PENDING after UNCERTAIN_OUTCOME acknowledgment. Review state and click Execute Plan when ready."
+              : "Task reset to PENDING. Click Execute Plan when ready to resume."
+          );
+        }
+        return;
+      }
+
+      if (effectiveMissionIdRef.current === originMissionId) {
+        setRetrySuccessMessage("Task reset to PENDING. Resuming approved mission execution...");
+      }
+
+      if (executeActionLockRef.current !== null) {
+        return;
+      }
+      executeActionLockRef.current = originMissionId;
+      setExecutingMissionId(originMissionId);
+      try {
+        const updated = await client.executeMission(originMissionId);
+        await Promise.all([loadMissions(), loadApprovals(), loadMissionDag(originMissionId)]);
+        if (effectiveMissionIdRef.current === originMissionId) {
+          if (updated.status === "COMPLETED") {
+            setExecuteSuccessMessage("Mission execution completed.");
+          } else if (updated.status === "WAITING_APPROVAL") {
+            setExecuteSuccessMessage("Execution paused: pending micro-approval required.");
+          } else if (updated.status === "EXECUTING") {
+            setExecuteSuccessMessage("Mission execution is in progress.");
+          } else if (updated.status === "FAILED") {
+            setExecuteError(updated.failureReason ?? "Mission execution failed.");
+          }
+        }
+      } catch (execErr) {
+        const message = handleApiError(execErr);
+        if (effectiveMissionIdRef.current === originMissionId) {
+          setExecuteError(message);
+        }
+        await Promise.all([loadMissions(), loadApprovals(), loadMissionDag(originMissionId)]);
+      } finally {
+        executeActionLockRef.current = null;
+        setExecutingMissionId(null);
+      }
+    } catch (err) {
+      const message = handleApiError(err);
+      if (effectiveMissionIdRef.current === originMissionId) {
+        setRetryError(message);
+      }
+      await Promise.all([loadMissions(), loadApprovals(), loadMissionDag(originMissionId)]);
+    } finally {
+      retryActionLockRef.current = null;
+      setRetryingTaskId(null);
+    }
+  };
+
+  // Stage 5.3-D: Micro-Approval Decision Handler
+  const handleRespondApproval = async (
+    approval: ApprovalRequest,
+    decision: "APPROVED" | "REJECTED",
+    fullPayloadReviewed: boolean
+  ) => {
+    if (approvalDecisionLockRef.current !== null) {
+      return;
+    }
+    const ownerMission = missions.find((m) =>
+      m.tasks.some((t) => t.id === approval.taskId)
+    );
+    const originMissionId = ownerMission?.id ?? effectiveMissionIdRef.current;
+    if (!originMissionId) {
+      return;
+    }
+
+    let payload: { decision: "APPROVED" | "REJECTED"; expectedPayload?: string };
+    try {
+      payload = buildMicroApprovalDecisionPayload({
+        decision,
+        approval,
+        fullPayloadReviewed,
+      });
+    } catch (validationErr) {
+      setApprovalDecisionError(
+        validationErr instanceof Error ? validationErr.message : String(validationErr)
+      );
+      return;
+    }
+
+    approvalDecisionLockRef.current = approval.id;
+    setRespondingApprovalId(approval.id);
+    setApprovalDecisionSuccess(null);
+    setApprovalDecisionError(null);
+    try {
+      const updated = await client.respondApproval(approval.id, payload);
+      notifyMicroApprovalResolved(approval.id);
+      await Promise.all([
+        loadApprovals(),
+        loadMissions(),
+        loadMissionDag(originMissionId),
+      ]);
+      if (
+        shouldApplyApprovalDecisionFeedback({
+          originMissionId,
+          currentSelectedMissionId: effectiveMissionIdRef.current,
+        })
+      ) {
+        setApprovalDecisionSuccess(
+          updated.status === "APPROVED"
+            ? "Micro-approval granted. Click Resume Mission Execution when ready."
+            : "Micro-approval rejected."
+        );
+      }
+    } catch (err) {
+      const message = handleApiError(err);
+      if (isStaleApprovalDecisionError(err)) {
+        notifyMicroApprovalResolved(approval.id);
+        await Promise.all([
+          loadApprovals(),
+          loadMissions(),
+          loadMissionDag(originMissionId),
+        ]);
+      }
+      if (
+        shouldApplyApprovalDecisionFeedback({
+          originMissionId,
+          currentSelectedMissionId: effectiveMissionIdRef.current,
+        })
+      ) {
+        setApprovalDecisionError(message);
+      }
+    } finally {
+      approvalDecisionLockRef.current = null;
+      setRespondingApprovalId(null);
+    }
+  };
+
+  const handleOpenMicroApprovalDrawer = (approvalId: string, missionId: string) => {
+    setApprovalDecisionSuccess(null);
+    setApprovalDecisionError(null);
+    if (!session.pendingMicroApprovals[approvalId]) {
+      const req = approvals.find((a) => a.id === approvalId);
+      if (req) {
+        notifyMicroApprovalPending(
+          {
+            approvalId: req.id,
+            taskId: req.taskId,
+            missionId,
+            actionType: req.actionType,
+            description: req.description,
+            riskLevel: req.riskLevel,
+            timestamp: req.createdAt,
+          },
+          missionId
+        );
+        return;
+      }
+    }
+    openMicroApprovalDrawer(approvalId, missionId);
   };
 
   const selectedMission = effectiveMission;
@@ -826,9 +1335,25 @@ export default function App() {
                       ID: {selectedMission.id}
                     </span>
                   </div>
-                  <span className={getStatusBadgeClass(selectedMission.status)}>
-                    {selectedMission.status}
-                  </span>
+                  <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ fontSize: "0.75rem", padding: "0.25rem 0.6rem" }}
+                      onClick={() => {
+                        const nextOpen = !isAuditDrawerOpen;
+                        setIsAuditDrawerOpen(nextOpen);
+                        if (nextOpen && session.authStatus === "authenticated") {
+                          void loadAuditLogs(selectedMission.id);
+                        }
+                      }}
+                    >
+                      {isAuditDrawerOpen ? "Hide Audit Log" : "Audit Log"}
+                    </button>
+                    <span className={getStatusBadgeClass(selectedMission.status)}>
+                      {selectedMission.status}
+                    </span>
+                  </div>
                 </div>
 
                 {isPlannedMission(selectedMission) ? (
@@ -839,6 +1364,14 @@ export default function App() {
                       isLoading={isLoadingDag}
                       error={dagError}
                       onRefreshDag={() => void loadMissionDag(selectedMission.id)}
+                      retryingTaskId={retryingTaskId}
+                      isMissionActionInFlight={
+                        executingMissionId === selectedMission.id ||
+                        cancellingMissionId === selectedMission.id
+                      }
+                      retrySuccessMessage={retrySuccessMessage}
+                      retryError={retryError}
+                      onRetryTask={handleRetryTask}
                     />
                     <PlanApprovalCard
                       key={selectedMission.id}
@@ -850,6 +1383,81 @@ export default function App() {
                       isApproving={isApprovingPlan}
                       onCheckWorkspaceTrust={handleCheckWorkspaceTrust}
                       onApprovePlan={handleApprovePlan}
+                    />
+                    <MissionExecutePanel
+                      mission={selectedMission}
+                      dag={resolveDagForMission(selectedMission, selectedDag)}
+                      hasPendingMicroApproval={resolveMissionPendingMicroApproval({
+                        mission: selectedMission,
+                        approvals,
+                        pendingMicroApprovals: session.pendingMicroApprovals,
+                        approvalsLoaded,
+                      })}
+                      pendingApprovalNotices={getPendingMicroApprovalsForMission(
+                        session.pendingMicroApprovals,
+                        selectedMission.id
+                      )}
+                      unassignedApprovalNotices={getUnassignedMicroApprovals(
+                        session.pendingMicroApprovals
+                      )}
+                      otherMissionNoticeCount={
+                        getOtherMissionMicroApprovals(
+                          session.pendingMicroApprovals,
+                          selectedMission.id
+                        ).length
+                      }
+                      onOpenMicroApprovalDrawer={(approvalId) =>
+                        handleOpenMicroApprovalDrawer(approvalId, selectedMission.id)
+                      }
+                      isExecuting={executingMissionId === selectedMission.id}
+                      isCancelling={cancellingMissionId === selectedMission.id}
+                      isReplanning={replanningMissionId === selectedMission.id}
+                      executeSuccessMessage={executeSuccessMessage}
+                      executeError={executeError}
+                      cancelSuccessMessage={cancelSuccessMessage}
+                      cancelError={cancelError}
+                      replanError={replanError}
+                      onExecute={handleExecuteMission}
+                      onCancel={handleCancelMission}
+                      onReplan={handleReplanMission}
+                    />
+                    <MicroApprovalDrawer
+                      isOpen={session.isMicroApprovalDrawerOpen}
+                      mission={selectedMission}
+                      activeNotice={
+                        session.activeMicroApprovalId
+                          ? session.pendingMicroApprovals[session.activeMicroApprovalId] ?? null
+                          : null
+                      }
+                      approvalRecord={
+                        session.activeMicroApprovalId
+                          ? approvals.find((a) => a.id === session.activeMicroApprovalId) ?? null
+                          : null
+                      }
+                      approvalsLoaded={approvalsLoaded}
+                      pendingNoticesForMission={getPendingMicroApprovalsForMission(
+                        session.pendingMicroApprovals,
+                        selectedMission.id
+                      )}
+                      respondingApprovalId={respondingApprovalId}
+                      decisionSuccess={approvalDecisionSuccess}
+                      decisionError={approvalDecisionError}
+                      onSelectApproval={(approvalId) =>
+                        openMicroApprovalDrawer(approvalId, selectedMission.id)
+                      }
+                      onClose={closeMicroApprovalDrawer}
+                      onRefreshApprovals={loadApprovals}
+                      onRespond={handleRespondApproval}
+                    />
+                    <AuditDrawer
+                      mission={selectedMission}
+                      isOpen={isAuditDrawerOpen}
+                      logs={auditLogs}
+                      isLoading={isLoadingAuditLogs}
+                      error={auditLogsError}
+                      isUnauthorized={auditLogsUnauthorized}
+                      onRefresh={() => loadAuditLogs(selectedMission.id)}
+                      onClose={() => setIsAuditDrawerOpen(false)}
                     />
                   </>
                 ) : (
@@ -1316,17 +1924,35 @@ export default function App() {
                     </pre>
                   </div>
                   <div style={{ display: "flex", gap: "0.5rem" }}>
+                    {(() => {
+                      const owner = missions.find((m) =>
+                        m.tasks.some((t) => t.id === app.taskId)
+                      );
+                      return (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          style={{ padding: "0.4rem 0.85rem" }}
+                          disabled={!owner}
+                          onClick={() => {
+                            if (owner) {
+                              if (selectedMission?.id !== owner.id) {
+                                setSelectedMissionId(owner.id);
+                              }
+                              handleOpenMicroApprovalDrawer(app.id, owner.id);
+                            }
+                          }}
+                        >
+                          Review in Drawer
+                        </button>
+                      );
+                    })()}
                     <button
-                      className="btn btn-success"
-                      style={{ padding: "0.4rem 0.85rem" }}
-                      onClick={() => void handleRespondApproval(app.id, "APPROVED")}
-                    >
-                      ✓ Approve
-                    </button>
-                    <button
+                      type="button"
                       className="btn btn-danger"
                       style={{ padding: "0.4rem 0.85rem" }}
-                      onClick={() => void handleRespondApproval(app.id, "REJECTED")}
+                      disabled={respondingApprovalId === app.id}
+                      onClick={() => void handleRespondApproval(app, "REJECTED", false)}
                     >
                       ✕ Reject
                     </button>
