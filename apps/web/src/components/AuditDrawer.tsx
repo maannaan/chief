@@ -4,6 +4,8 @@ import {
   extractAuditActor,
   filterAuditLogsForMission,
   formatAuditTextPreview,
+  getAuditDecisionLabel,
+  getAuditOperationLabel,
   sanitizeAuditMetadataText,
 } from "../state/missionControl";
 
@@ -148,6 +150,8 @@ export function AuditDrawer({
         >
           {missionLogs.map((entry) => {
             const actor = extractAuditActor(entry);
+            const operationLabel = getAuditOperationLabel(entry.operation);
+            const decisionDisplay = getAuditDecisionLabel(entry.approvalDecision);
             const safeTarget = sanitizeAuditMetadataText(entry.targetPathOrCommand);
             const safeSummary = sanitizeAuditMetadataText(entry.outputSummary);
             const safeBlock = sanitizeAuditMetadataText(entry.blockReason);
@@ -176,7 +180,12 @@ export function AuditDrawer({
                   }}
                 >
                   <div style={{ display: "flex", gap: "0.45rem", alignItems: "center", flexWrap: "wrap" }}>
-                    <strong style={{ color: "var(--text-main)" }}>{entry.operation}</strong>
+                    <strong style={{ color: "var(--text-main)" }}>{operationLabel}</strong>
+                    {operationLabel !== entry.operation && (
+                      <code style={{ fontSize: "0.68rem", color: "var(--text-muted)" }}>
+                        {entry.operation}
+                      </code>
+                    )}
                     <span
                       className={getAuditStatusClass(entry.status)}
                       style={{ fontSize: "0.66rem", padding: "0.1rem 0.4rem" }}
@@ -194,6 +203,7 @@ export function AuditDrawer({
                     display: "flex",
                     gap: "0.85rem",
                     flexWrap: "wrap",
+                    alignItems: "center",
                     fontSize: "0.72rem",
                     color: "var(--text-muted)",
                     marginBottom: "0.3rem",
@@ -201,7 +211,23 @@ export function AuditDrawer({
                 >
                   <span>Actor: {actor ?? `Unavailable (role: ${entry.agentRole})`}</span>
                   <span>Tool: {entry.toolName}</span>
-                  <span>Decision: {entry.approvalDecision}</span>
+                  <span>
+                    Decision:{" "}
+                    <span
+                      className={
+                        decisionDisplay.isHumanApproval
+                          ? "status-badge connected"
+                          : entry.approvalDecision === "REJECTED" ||
+                            entry.approvalDecision === "BLOCKED_POLICY"
+                          ? "status-badge disconnected"
+                          : "status-badge checking"
+                      }
+                      style={{ fontSize: "0.65rem", padding: "0.08rem 0.4rem" }}
+                    >
+                      {decisionDisplay.label}
+                    </span>{" "}
+                    <code style={{ fontSize: "0.67rem" }}>({decisionDisplay.rawCode})</code>
+                  </span>
                   <span>Task: {entry.taskId}</span>
                   {entry.approvalId && <span>Approval: {entry.approvalId}</span>}
                   {entry.exitCode !== undefined && <span>Exit: {entry.exitCode}</span>}

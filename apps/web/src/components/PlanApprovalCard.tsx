@@ -39,12 +39,12 @@ export function PlanApprovalCard({
   const [trustCheckError, setTrustCheckError] = useState<string | null>(null);
   const [isCheckingTrust, setIsCheckingTrust] = useState(false);
 
-  // Reset form state cleanly whenever the mission changes
+  // Reset form state cleanly whenever the mission or reopen cycle changes
   useEffect(() => {
     setExecutionScope("read_only");
     setApprovalError(null);
     setTrustCheckError(null);
-  }, [mission.id]);
+  }, [mission.id, mission.reopenCount]);
 
   if (mission.status !== "PLANNING" || mission.tasks.length === 0 || mission.approvedAt) {
     return null;

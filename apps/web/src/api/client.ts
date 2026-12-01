@@ -15,6 +15,7 @@ import type {
   MissionDagResponse,
   MissionExecutePayload,
   MissionPlanResponse,
+  MissionReopenRequest,
   MissionStatus,
   SendMessageResponse,
   Task,
@@ -192,6 +193,14 @@ export class ChiefApiClient {
       "POST",
       `/api/missions/${encodeURIComponent(missionId)}/cancel`,
       { body: {} }
+    );
+  }
+
+  public reopenMission(missionId: string, payload: MissionReopenRequest): Promise<Mission> {
+    return this.request<Mission>(
+      "POST",
+      `/api/missions/${encodeURIComponent(missionId)}/reopen`,
+      { body: payload }
     );
   }
 

@@ -1,14 +1,19 @@
-import type {
-  ApprovalRequest,
-  AuditLogEntry,
-  ExecutionScope,
-  Mission,
-  MissionApprovalPayload,
-  MissionDagResponse,
-  PlannedTask,
-  Task,
-  TaskRetryRequest,
-  UncertainOutcomePayload,
+import {
+  MAX_TASK_RETRIES,
+  type ApprovalDecision,
+  type ApprovalRequest,
+  type AuditLogEntry,
+  type CancelledLifecycleCode,
+  type ExecutionScope,
+  type Mission,
+  type MissionApprovalPayload,
+  type MissionDagResponse,
+  type MissionReopenRequest,
+  type PlannedTask,
+  type Task,
+  type TaskRetryRequest,
+  type TaskStatus,
+  type UncertainOutcomePayload,
 } from "@chief/types";
 import { ChiefApiError } from "../api/client";
 import type { PendingMicroApprovalNotice } from "./session";
@@ -309,10 +314,36 @@ export function isMissionCancelled(mission: Mission | null): boolean {
 }
 
 /**
+ * Checks whether a cancelled mission can currently be explicitly reopened into PLANNING.
+ */
+export function canReopenMission(
+  mission: Mission | null,
+  options?: {
+    isReopening?: boolean;
+    isBusyWithOtherAction?: boolean;
+  }
+): boolean {
+  if (!mission || options?.isReopening || options?.isBusyWithOtherAction) {
+    return false;
+  }
+  return mission.status === "FAILED" && Boolean(mission.cancelledAt);
+}
+
+/**
+ * Builds an explicit MissionReopenRequest payload requiring confirmed: true.
+ */
+export function buildReopenPayload(confirmed: boolean): MissionReopenRequest {
+  if (confirmed !== true) {
+    throw new Error("Explicit confirmation is required to reopen a cancelled mission.");
+  }
+  return { confirmed: true };
+}
+
+/**
  * Checks whether an approved mission can be executed or resumed from the UI.
- * Fail-closed on pending micro-approvals: `hasPendingMicroApproval` must be explicitly `false`,
- * in addition to valid persisted approval metadata, non-cancelled state, a matching live DAG hash,
- * and an accepted mission status (`PLANNING` or `WAITING_APPROVAL`).
+ * Fail-closed on pending micro-approvals (`hasPendingMicroApproval` must be explicitly `false`),
+ * unresolved `FAILED` tasks, cancelled state, missing approval metadata,
+ * mismatched live DAG hash, or disallowed mission status.
  */
 export function canExecuteMission(
   mission: Mission | null,
@@ -320,6 +351,7 @@ export function canExecuteMission(
   options?: {
     isExecuting?: boolean;
     isCancelling?: boolean;
+    isReopening?: boolean;
     hasPendingMicroApproval?: boolean;
   }
 ): boolean {
@@ -327,6 +359,7 @@ export function canExecuteMission(
     !mission ||
     options?.isExecuting ||
     options?.isCancelling ||
+    options?.isReopening ||
     options?.hasPendingMicroApproval !== false
   ) {
     return false;
@@ -335,6 +368,9 @@ export function canExecuteMission(
     return false;
   }
   if (mission.status !== "PLANNING" && mission.status !== "WAITING_APPROVAL") {
+    return false;
+  }
+  if (mission.tasks.some((t) => t.status === "FAILED")) {
     return false;
   }
   if (
@@ -377,64 +413,291 @@ export function buildReplanPayload(mission: Mission): { objective: string; title
   return title ? { objective, title } : { objective };
 }
 
+const LEGACY_DEPENDENCY_BLOCKED_REGEX = /^Blocked: Prerequisite dependency '([^']+)' failed\.$/;
+
+export type ParsedTaskFailure =
+  | {
+      kind: "uncertain";
+      code: "UNCERTAIN_OUTCOME";
+      reason: string;
+      interruptedAt: string;
+      sideEffectType: string;
+      requiresManualReconciliation: boolean;
+      toolName?: string;
+      targetPathOrCommand?: string;
+    }
+  | {
+      kind: "dependency_blocked";
+      code: "DEPENDENCY_BLOCKED";
+      failedDepId: string;
+      reason: string;
+      sideEffectType: "none";
+      requiresManualReconciliation: false;
+    }
+  | {
+      kind: "cancelled";
+      code: CancelledLifecycleCode;
+      reason: string;
+      sideEffectType: "none";
+      requiresManualReconciliation: false;
+      abortedAt: string;
+      previousTaskStatus?: TaskStatus;
+      toolName?: string;
+    }
+  | {
+      kind: "error";
+      code: null;
+      reason: string;
+      requiresManualReconciliation: false;
+    };
+
 /**
- * Parses an UNCERTAIN_OUTCOME JSON errorMessage if present on a failed task.
+ * Parses structured Stage 5.4-D task failure payloads (`UNCERTAIN_OUTCOME`, `DEPENDENCY_BLOCKED`,
+ * `CANCELLED_NOT_STARTED`, `CANCELLED_READ_ONLY`, `CANCELLED_WAITING_APPROVAL`), legacy dependency-blocked
+ * strings, malformed JSON, and ordinary plain-text error messages safely.
  */
-export function parseUncertainOutcome(task: Task): UncertainOutcomePayload | null {
+export function parseTaskFailureInfo(task: Task): ParsedTaskFailure | null {
   if (!task.errorMessage || typeof task.errorMessage !== "string") {
     return null;
   }
   const trimmed = task.errorMessage.trim();
-  if (!trimmed.startsWith("{")) {
+  if (!trimmed) {
     return null;
   }
 
-  try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object" || parsed.code !== "UNCERTAIN_OUTCOME") {
-      return null;
-    }
+  const legacyDepMatch = LEGACY_DEPENDENCY_BLOCKED_REGEX.exec(trimmed);
+  if (legacyDepMatch) {
     return {
-      code: "UNCERTAIN_OUTCOME",
-      reason:
-        typeof parsed.reason === "string"
-          ? parsed.reason
-          : "Task interrupted with uncertain workspace side effects.",
-      interruptedAt:
-        typeof parsed.interruptedAt === "string"
-          ? parsed.interruptedAt
-          : typeof parsed.abortedAt === "string"
-          ? parsed.abortedAt
-          : "",
-      sideEffectType:
-        typeof parsed.sideEffectType === "string" ? parsed.sideEffectType : "unknown",
-      requiresManualReconciliation: Boolean(parsed.requiresManualReconciliation ?? true),
-      toolName: typeof parsed.toolName === "string" ? parsed.toolName : undefined,
-      targetPathOrCommand:
-        typeof parsed.targetPathOrCommand === "string"
-          ? parsed.targetPathOrCommand
-          : undefined,
+      kind: "dependency_blocked",
+      code: "DEPENDENCY_BLOCKED",
+      failedDepId: legacyDepMatch[1],
+      reason: trimmed,
+      sideEffectType: "none",
+      requiresManualReconciliation: false,
     };
-  } catch {
+  }
+
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object") {
+        if (parsed.code === "UNCERTAIN_OUTCOME") {
+          return {
+            kind: "uncertain",
+            code: "UNCERTAIN_OUTCOME",
+            reason:
+              typeof parsed.reason === "string"
+                ? parsed.reason
+                : "Task interrupted with uncertain workspace side effects.",
+            interruptedAt:
+              typeof parsed.interruptedAt === "string"
+                ? parsed.interruptedAt
+                : typeof parsed.abortedAt === "string"
+                ? parsed.abortedAt
+                : "",
+            sideEffectType:
+              typeof parsed.sideEffectType === "string" ? parsed.sideEffectType : "unknown",
+            requiresManualReconciliation: Boolean(
+              parsed.requiresManualReconciliation ?? true
+            ),
+            toolName: typeof parsed.toolName === "string" ? parsed.toolName : undefined,
+            targetPathOrCommand:
+              typeof parsed.targetPathOrCommand === "string"
+                ? parsed.targetPathOrCommand
+                : undefined,
+          };
+        }
+
+        if (parsed.code === "DEPENDENCY_BLOCKED") {
+          const failedDepId =
+            typeof parsed.failedDepId === "string" && parsed.failedDepId.trim()
+              ? parsed.failedDepId.trim()
+              : "unknown";
+          return {
+            kind: "dependency_blocked",
+            code: "DEPENDENCY_BLOCKED",
+            failedDepId,
+            reason:
+              typeof parsed.reason === "string" && parsed.reason.trim()
+                ? parsed.reason
+                : `Blocked: Prerequisite dependency '${failedDepId}' failed.`,
+            sideEffectType: "none",
+            requiresManualReconciliation: false,
+          };
+        }
+
+        if (
+          parsed.code === "CANCELLED_NOT_STARTED" ||
+          parsed.code === "CANCELLED_READ_ONLY" ||
+          parsed.code === "CANCELLED_WAITING_APPROVAL"
+        ) {
+          return {
+            kind: "cancelled",
+            code: parsed.code,
+            reason:
+              typeof parsed.reason === "string" && parsed.reason.trim()
+                ? parsed.reason
+                : "Task was aborted cleanly by mission cancellation without side effects.",
+            sideEffectType: "none",
+            requiresManualReconciliation: false,
+            abortedAt: typeof parsed.abortedAt === "string" ? parsed.abortedAt : "",
+            previousTaskStatus:
+              typeof parsed.previousTaskStatus === "string"
+                ? (parsed.previousTaskStatus as TaskStatus)
+                : undefined,
+            toolName: typeof parsed.toolName === "string" ? parsed.toolName : undefined,
+          };
+        }
+
+        return {
+          kind: "error",
+          code: null,
+          reason:
+            typeof parsed.reason === "string" && parsed.reason.trim()
+              ? parsed.reason
+              : trimmed,
+          requiresManualReconciliation: false,
+        };
+      }
+    } catch {
+      return {
+        kind: "error",
+        code: null,
+        reason: trimmed,
+        requiresManualReconciliation: false,
+      };
+    }
+  }
+
+  return {
+    kind: "error",
+    code: null,
+    reason: trimmed,
+    requiresManualReconciliation: false,
+  };
+}
+
+/**
+ * Parses an UNCERTAIN_OUTCOME JSON errorMessage if present on a failed task.
+ */
+export function parseUncertainOutcome(task: Task): UncertainOutcomePayload | null {
+  const parsed = parseTaskFailureInfo(task);
+  if (!parsed || parsed.kind !== "uncertain") {
     return null;
   }
+  return {
+    code: "UNCERTAIN_OUTCOME",
+    reason: parsed.reason,
+    interruptedAt: parsed.interruptedAt,
+    sideEffectType: parsed.sideEffectType,
+    requiresManualReconciliation: parsed.requiresManualReconciliation,
+    toolName: parsed.toolName,
+    targetPathOrCommand: parsed.targetPathOrCommand,
+  };
 }
 
 export function isUncertainOutcome(task: Task): boolean {
   return parseUncertainOutcome(task) !== null;
 }
 
+export interface TaskRetryAvailability {
+  allowed: boolean;
+  reason: string | null;
+  retryCount: number;
+  maxRetries: number;
+  remainingRetries: number;
+}
+
 /**
- * Cancelled missions remain terminal; only failed tasks on non-cancelled missions are retryable.
+ * Computes retry eligibility, remaining allowance out of MAX_TASK_RETRIES, and a clear
+ * operator explanation whenever retry is unavailable.
+ */
+export function getTaskRetryAvailability(
+  task: Task,
+  mission?: Mission | null
+): TaskRetryAvailability {
+  const retryCount = Math.max(0, Number(task.retryCount ?? 0));
+  const maxRetries = MAX_TASK_RETRIES;
+  const remainingRetries = Math.max(0, maxRetries - retryCount);
+
+  if (task.status !== "FAILED") {
+    return {
+      allowed: false,
+      reason: `Task is in '${task.status}' status; only FAILED tasks can be retried.`,
+      retryCount,
+      maxRetries,
+      remainingRetries,
+    };
+  }
+
+  if (mission && (Boolean(mission.cancelledAt) || isMissionCancelled(mission))) {
+    return {
+      allowed: false,
+      reason: "Mission is cancelled. Explicitly reopen the mission before retrying tasks.",
+      retryCount,
+      maxRetries,
+      remainingRetries,
+    };
+  }
+
+  if (mission && (mission.status === "EXECUTING" || mission.status === "WAITING_APPROVAL")) {
+    return {
+      allowed: false,
+      reason: `Retry unavailable while parent mission is '${mission.status}'.`,
+      retryCount,
+      maxRetries,
+      remainingRetries,
+    };
+  }
+
+  if (retryCount >= maxRetries) {
+    return {
+      allowed: false,
+      reason: `Maximum retry limit reached (${retryCount}/${maxRetries} retries used).`,
+      retryCount,
+      maxRetries,
+      remainingRetries: 0,
+    };
+  }
+
+  const failureInfo = parseTaskFailureInfo(task);
+  if (failureInfo?.kind === "dependency_blocked" && mission) {
+    const depIds =
+      task.dependencies && task.dependencies.length > 0
+        ? task.dependencies
+        : failureInfo.failedDepId && failureInfo.failedDepId !== "unknown"
+        ? [failureInfo.failedDepId]
+        : [];
+    const failedPrereqs = depIds.filter((depId) => {
+      const depTask = mission.tasks.find((t) => t.id === depId);
+      return depTask?.status === "FAILED";
+    });
+    if (failedPrereqs.length > 0) {
+      return {
+        allowed: false,
+        reason: `Blocked by failed prerequisite(s): ${failedPrereqs.join(", ")}. Retry the failed prerequisite first.`,
+        retryCount,
+        maxRetries,
+        remainingRetries,
+      };
+    }
+  }
+
+  return {
+    allowed: true,
+    reason: null,
+    retryCount,
+    maxRetries,
+    remainingRetries,
+  };
+}
+
+/**
+ * Cancelled missions remain terminal until explicitly reopened; only retryable failed tasks
+ * within MAX_TASK_RETRIES on non-active missions with satisfied prerequisites may be retried.
  */
 export function canRetryTask(task: Task, mission?: Mission | null): boolean {
-  if (task.status !== "FAILED") {
-    return false;
-  }
-  if (mission && isMissionCancelled(mission)) {
-    return false;
-  }
-  return true;
+  return getTaskRetryAvailability(task, mission).allowed;
 }
 
 /**
@@ -502,7 +765,7 @@ export function canAutoResumeAfterRetry(input: {
   if (input.mission.status !== "PLANNING") {
     return false;
   }
-  if (input.mission.tasks.some((t) => t.status === "WAITING_APPROVAL")) {
+  if (input.mission.tasks.some((t) => t.status === "WAITING_APPROVAL" || t.status === "FAILED")) {
     return false;
   }
   if (
@@ -773,4 +1036,82 @@ export function classifyAuditLoadError(err: unknown): {
     kind: "error",
     message: err instanceof Error ? err.message : String(err),
   };
+}
+
+export interface AuditDecisionDisplay {
+  label: string;
+  rawCode: string;
+  isHumanApproval: boolean;
+}
+
+const AUDIT_OPERATION_LABELS: Record<string, string> = {
+  mission_plan_approval: "Plan Approved",
+  mission_execution_start: "Execution Started",
+  mission_execution_complete: "Execution Completed",
+  mission_cancellation: "Mission Cancelled",
+  mission_reopen: "Mission Reopened",
+  task_retry: "Task Retried",
+  task_dependency_blocked: "Task Blocked by Prerequisite",
+  task_dependency_unblocked: "Dependent Task Unblocked",
+  task_crash_recovery: "Task Crash Recovery",
+  mission_crash_recovery: "Mission Crash Recovery",
+};
+
+/**
+ * Formats an audit operation into a clear operator-facing label while keeping
+ * lifecycle controls distinct from approvals.
+ */
+export function getAuditOperationLabel(operation: string): string {
+  const trimmed = typeof operation === "string" ? operation.trim() : "";
+  if (!trimmed) {
+    return "Audit Event";
+  }
+  return AUDIT_OPERATION_LABELS[trimmed] ?? trimmed;
+}
+
+/**
+ * Formats an ApprovalDecision code without ever misrepresenting OPERATOR_ACTION
+ * (retries, cancellations, reopens, dependency unblocks) as HUMAN_APPROVED.
+ */
+export function getAuditDecisionLabel(
+  decision: ApprovalDecision | string
+): AuditDecisionDisplay {
+  switch (decision) {
+    case "HUMAN_APPROVED":
+      return {
+        label: "Human Approval",
+        rawCode: decision,
+        isHumanApproval: true,
+      };
+    case "AUTO_APPROVED":
+      return {
+        label: "Auto-Approved",
+        rawCode: decision,
+        isHumanApproval: false,
+      };
+    case "OPERATOR_ACTION":
+      return {
+        label: "Operator Action",
+        rawCode: decision,
+        isHumanApproval: false,
+      };
+    case "REJECTED":
+      return {
+        label: "Rejected",
+        rawCode: decision,
+        isHumanApproval: false,
+      };
+    case "BLOCKED_POLICY":
+      return {
+        label: "Policy Blocked",
+        rawCode: decision,
+        isHumanApproval: false,
+      };
+    default:
+      return {
+        label: String(decision),
+        rawCode: String(decision),
+        isHumanApproval: false,
+      };
+  }
 }

@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import type { Mission, PlannedTask, Task, TaskRetryRequest } from "@chief/types";
 import {
   buildRetryPayload,
-  canRetryTask,
+  getTaskRetryAvailability,
+  parseTaskFailureInfo,
   parseUncertainOutcome,
 } from "../state/missionControl";
 
@@ -51,10 +52,21 @@ export function TaskRow({
   }, [mission.id, plannedTask.id, runtimeTask?.status]);
 
   const status = runtimeTask?.status ?? "PENDING";
+  const failureInfo = runtimeTask ? parseTaskFailureInfo(runtimeTask) : null;
   const uncertain = runtimeTask ? parseUncertainOutcome(runtimeTask) : null;
-  const retryAllowed = Boolean(runtimeTask && onRetryTask && canRetryTask(runtimeTask, mission));
+  const retryAvailability = runtimeTask ? getTaskRetryAvailability(runtimeTask, mission) : null;
+  const retryAllowed = Boolean(runtimeTask && onRetryTask && retryAvailability?.allowed);
   const disabled = isRetrying || isBusyWithOtherAction;
   const uncertainAckComplete = ackInspected && ackMayHaveExecuted && ackTaskSideEffect;
+
+  const cancelledCategoryLabel =
+    failureInfo?.kind === "cancelled"
+      ? failureInfo.code === "CANCELLED_NOT_STARTED"
+        ? "Cancelled (Never Started)"
+        : failureInfo.code === "CANCELLED_READ_ONLY"
+        ? "Cancelled (Read-Only Tool Interrupted)"
+        : "Cancelled While Awaiting Approval"
+      : null;
 
   const handleConfirmRetry = async () => {
     if (!runtimeTask || !onRetryTask || disabled) return;
@@ -129,11 +141,14 @@ export function TaskRow({
         </div>
       )}
 
-      {runtimeTask && (runtimeTask.retryCount ?? 0) > 0 && (
-        <div style={{ fontSize: "0.7rem", color: "var(--text-muted)", marginTop: "0.25rem" }}>
-          Retry count: {runtimeTask.retryCount}
-        </div>
-      )}
+      {runtimeTask &&
+        retryAvailability &&
+        (retryAvailability.retryCount > 0 || status === "FAILED") && (
+          <div style={{ fontSize: "0.7rem", color: "var(--text-muted)", marginTop: "0.25rem" }}>
+            Retries: {retryAvailability.retryCount} / {retryAvailability.maxRetries} (
+            {retryAvailability.remainingRetries} remaining)
+          </div>
+        )}
 
       {runtimeTask?.currentTool && (status === "IN_PROGRESS" || status === "WAITING_APPROVAL") && (
         <div
@@ -189,7 +204,8 @@ export function TaskRow({
           </div>
           <div style={{ marginTop: "0.2rem" }}>{uncertain.reason}</div>
           <div style={{ marginTop: "0.2rem", fontFamily: "monospace", fontSize: "0.69rem" }}>
-            Side effect: {uncertain.sideEffectType}
+            Code: UNCERTAIN_OUTCOME · Side effect: {uncertain.sideEffectType}
+            {uncertain.toolName ? ` · Tool: ${uncertain.toolName}` : ""}
             {uncertain.interruptedAt ? ` · Interrupted: ${uncertain.interruptedAt}` : ""}
           </div>
           <div style={{ marginTop: "0.2rem" }}>
@@ -198,12 +214,64 @@ export function TaskRow({
         </div>
       )}
 
-      {status === "FAILED" && !uncertain && runtimeTask?.errorMessage && (
+      {status === "FAILED" && failureInfo?.kind === "dependency_blocked" && (
+        <div
+          style={{
+            marginTop: "0.45rem",
+            padding: "0.5rem 0.6rem",
+            fontSize: "0.73rem",
+            background: "var(--bg-primary)",
+            border: "1px solid var(--border-color)",
+            borderRadius: "6px",
+          }}
+        >
+          <div>
+            <strong>Blocked by Failed Prerequisite</strong> (<code>{failureInfo.failedDepId}</code>)
+          </div>
+          <div style={{ marginTop: "0.2rem", color: "var(--text-muted)" }}>
+            {failureInfo.reason}
+          </div>
+          <div style={{ marginTop: "0.2rem", fontFamily: "monospace", fontSize: "0.69rem", color: "var(--text-muted)" }}>
+            Code: {failureInfo.code} · Side effects: none (task did not start)
+          </div>
+        </div>
+      )}
+
+      {status === "FAILED" && failureInfo?.kind === "cancelled" && cancelledCategoryLabel && (
+        <div
+          style={{
+            marginTop: "0.45rem",
+            padding: "0.5rem 0.6rem",
+            fontSize: "0.73rem",
+            background: "var(--bg-primary)",
+            border: "1px solid var(--border-color)",
+            borderRadius: "6px",
+          }}
+        >
+          <div>
+            <strong>{cancelledCategoryLabel}</strong>
+          </div>
+          <div style={{ marginTop: "0.2rem", color: "var(--text-muted)" }}>
+            {failureInfo.reason}
+          </div>
+          <div style={{ marginTop: "0.2rem", fontFamily: "monospace", fontSize: "0.69rem", color: "var(--text-muted)" }}>
+            Code: {failureInfo.code} · Side effects: none
+            {failureInfo.toolName ? ` · Tool: ${failureInfo.toolName}` : ""}
+            {failureInfo.previousTaskStatus ? ` · Previous: ${failureInfo.previousTaskStatus}` : ""}
+            {failureInfo.abortedAt ? ` · Aborted: ${failureInfo.abortedAt}` : ""}
+          </div>
+        </div>
+      )}
+
+      {status === "FAILED" && failureInfo?.kind === "error" && (
         <div
           className="alert-box error"
           style={{ marginTop: "0.45rem", padding: "0.45rem 0.55rem", fontSize: "0.73rem" }}
         >
-          {runtimeTask.errorMessage}
+          <div>
+            <strong>Task Failed</strong>
+          </div>
+          <div style={{ marginTop: "0.15rem" }}>{failureInfo.reason}</div>
         </div>
       )}
 
@@ -213,6 +281,18 @@ export function TaskRow({
           style={{ marginTop: "0.45rem", padding: "0.4rem 0.55rem", fontSize: "0.72rem" }}
         >
           {localError}
+        </div>
+      )}
+
+      {status === "FAILED" && !retryAllowed && retryAvailability?.reason && (
+        <div
+          style={{
+            marginTop: "0.4rem",
+            fontSize: "0.71rem",
+            color: "var(--text-muted)",
+          }}
+        >
+          Retry unavailable: {retryAvailability.reason}
         </div>
       )}
 

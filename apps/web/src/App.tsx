@@ -4,6 +4,7 @@ import type {
   Mission,
   MissionApprovalPayload,
   MissionDagResponse,
+  MissionReopenRequest,
   Task,
   TaskRetryRequest,
   ApprovalRequest,
@@ -31,6 +32,7 @@ import {
   canAutoResumeAfterRetry,
   canCancelMission,
   canExecuteMission,
+  canReopenMission,
   classifyAuditLoadError,
   createLatestRequestGuard,
   filterAuditLogsForMission,
@@ -131,14 +133,17 @@ export default function App() {
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [approvalsLoaded, setApprovalsLoaded] = useState(false);
 
-  // Stage 5.3-B execution, cancellation, and re-plan state
+  // Stage 5.3-B / Stage 5.5 execution, cancellation, reopen, and re-plan state
   const [executingMissionId, setExecutingMissionId] = useState<string | null>(null);
   const [cancellingMissionId, setCancellingMissionId] = useState<string | null>(null);
+  const [reopeningMissionId, setReopeningMissionId] = useState<string | null>(null);
   const [replanningMissionId, setReplanningMissionId] = useState<string | null>(null);
   const [executeSuccessMessage, setExecuteSuccessMessage] = useState<string | null>(null);
   const [executeError, setExecuteError] = useState<string | null>(null);
   const [cancelSuccessMessage, setCancelSuccessMessage] = useState<string | null>(null);
   const [cancelError, setCancelError] = useState<string | null>(null);
+  const [reopenSuccessMessage, setReopenSuccessMessage] = useState<string | null>(null);
+  const [reopenError, setReopenError] = useState<string | null>(null);
   const [replanError, setReplanError] = useState<string | null>(null);
   const [retryingTaskId, setRetryingTaskId] = useState<string | null>(null);
   const [retrySuccessMessage, setRetrySuccessMessage] = useState<string | null>(null);
@@ -180,6 +185,7 @@ export default function App() {
   const missionsRef = useRef<Mission[]>([]);
   const executeActionLockRef = useRef<string | null>(null);
   const cancelActionLockRef = useRef<string | null>(null);
+  const reopenActionLockRef = useRef<string | null>(null);
   const replanActionLockRef = useRef<string | null>(null);
   const retryActionLockRef = useRef<string | null>(null);
   const approvalDecisionLockRef = useRef<string | null>(null);
@@ -219,9 +225,11 @@ export default function App() {
     setApprovalsLoaded(false);
     setExecutingMissionId(null);
     setCancellingMissionId(null);
+    setReopeningMissionId(null);
     setReplanningMissionId(null);
     executeActionLockRef.current = null;
     cancelActionLockRef.current = null;
+    reopenActionLockRef.current = null;
     replanActionLockRef.current = null;
     retryActionLockRef.current = null;
     approvalDecisionLockRef.current = null;
@@ -229,6 +237,8 @@ export default function App() {
     setExecuteError(null);
     setCancelSuccessMessage(null);
     setCancelError(null);
+    setReopenSuccessMessage(null);
+    setReopenError(null);
     setReplanError(null);
     setRetryingTaskId(null);
     setRetrySuccessMessage(null);
@@ -538,6 +548,8 @@ export default function App() {
     setExecuteError(null);
     setCancelSuccessMessage(null);
     setCancelError(null);
+    setReopenSuccessMessage(null);
+    setReopenError(null);
     setReplanError(null);
     setRetrySuccessMessage(null);
     setRetryError(null);
@@ -738,6 +750,8 @@ export default function App() {
     setMissionError(null);
     try {
       await client.approveMission(missionId, payload);
+      setReopenSuccessMessage(null);
+      setReopenError(null);
       await loadMissions();
       await loadMissionDag(missionId);
     } catch (err) {
@@ -759,9 +773,11 @@ export default function App() {
     });
     if (
       executeActionLockRef.current !== null ||
+      reopenActionLockRef.current !== null ||
       !canExecuteMission(targetMission, resolveDagForMission(targetMission, selectedDag), {
         isExecuting: executingMissionId !== null,
         isCancelling: cancellingMissionId !== null,
+        isReopening: reopeningMissionId !== null,
         hasPendingMicroApproval: pendingFlag,
       })
     ) {
@@ -774,6 +790,8 @@ export default function App() {
     setExecuteError(null);
     setCancelSuccessMessage(null);
     setCancelError(null);
+    setReopenSuccessMessage(null);
+    setReopenError(null);
     try {
       const updated = await client.executeMission(missionId);
       await Promise.all([loadMissions(), loadApprovals(), loadMissionDag(missionId)]);
@@ -805,6 +823,7 @@ export default function App() {
     const targetMission = missions.find((m) => m.id === missionId) ?? null;
     if (
       cancelActionLockRef.current !== null ||
+      reopenActionLockRef.current !== null ||
       !canCancelMission(targetMission, { isCancelling: cancellingMissionId !== null })
     ) {
       return;
@@ -834,9 +853,72 @@ export default function App() {
     }
   };
 
+  // Stage 5.5 Increment 2: Explicit Mission Reopen
+  const handleReopenMission = async (missionId: string, payload: MissionReopenRequest) => {
+    const targetMission = missions.find((m) => m.id === missionId) ?? null;
+    if (
+      reopenActionLockRef.current !== null ||
+      executeActionLockRef.current !== null ||
+      cancelActionLockRef.current !== null ||
+      replanActionLockRef.current !== null ||
+      retryActionLockRef.current !== null ||
+      !canReopenMission(targetMission, {
+        isReopening: reopeningMissionId !== null,
+        isBusyWithOtherAction:
+          executingMissionId !== null ||
+          cancellingMissionId !== null ||
+          replanningMissionId !== null ||
+          retryingTaskId !== null,
+      })
+    ) {
+      return;
+    }
+
+    reopenActionLockRef.current = missionId;
+    setReopeningMissionId(missionId);
+    setReopenSuccessMessage(null);
+    setReopenError(null);
+    setCancelSuccessMessage(null);
+    setCancelError(null);
+    setExecuteSuccessMessage(null);
+    setExecuteError(null);
+    setRetrySuccessMessage(null);
+    setRetryError(null);
+    try {
+      await client.reopenMission(missionId, payload);
+      // Clear stale approval/workspace-root bindings so prior approvals or trust state are never reused
+      setApprovalWorkspaceRoot("");
+      setTrustCheckResult(null);
+      const refreshes: Promise<unknown>[] = [
+        loadMissions(),
+        loadMissionDag(missionId),
+        loadApprovals(),
+        loadTrustedWorkspaces(),
+      ];
+      if (isAuditDrawerOpen && effectiveMissionIdRef.current === missionId) {
+        refreshes.push(loadAuditLogs(missionId));
+      }
+      await Promise.all(refreshes);
+      if (effectiveMissionIdRef.current === missionId) {
+        setReopenSuccessMessage(
+          "Mission reopened into PLANNING. Prior approval and workspace bindings were cleared; complete fresh workspace trust verification and plan approval before executing."
+        );
+      }
+    } catch (err) {
+      const message = handleApiError(err);
+      if (effectiveMissionIdRef.current === missionId) {
+        setReopenError(message);
+      }
+      await Promise.all([loadMissions(), loadMissionDag(missionId), loadApprovals()]);
+    } finally {
+      reopenActionLockRef.current = null;
+      setReopeningMissionId(null);
+    }
+  };
+
   // Stage 5.3-B: Re-plan cancelled mission with same objective (no approval/trust carry-over, no auto-execute)
   const handleReplanMission = async (mission: Mission) => {
-    if (replanActionLockRef.current !== null) {
+    if (replanActionLockRef.current !== null || reopenActionLockRef.current !== null) {
       return;
     }
 
@@ -872,7 +954,8 @@ export default function App() {
     if (
       retryActionLockRef.current !== null ||
       executeActionLockRef.current !== null ||
-      cancelActionLockRef.current !== null
+      cancelActionLockRef.current !== null ||
+      reopenActionLockRef.current !== null
     ) {
       return;
     }
@@ -1367,14 +1450,16 @@ export default function App() {
                       retryingTaskId={retryingTaskId}
                       isMissionActionInFlight={
                         executingMissionId === selectedMission.id ||
-                        cancellingMissionId === selectedMission.id
+                        cancellingMissionId === selectedMission.id ||
+                        reopeningMissionId === selectedMission.id ||
+                        replanningMissionId === selectedMission.id
                       }
                       retrySuccessMessage={retrySuccessMessage}
                       retryError={retryError}
                       onRetryTask={handleRetryTask}
                     />
                     <PlanApprovalCard
-                      key={selectedMission.id}
+                      key={`${selectedMission.id}:${selectedMission.reopenCount ?? 0}`}
                       mission={selectedMission}
                       dag={resolveDagForMission(selectedMission, selectedDag)}
                       workspaceRoot={approvalWorkspaceRoot}
@@ -1411,14 +1496,18 @@ export default function App() {
                       }
                       isExecuting={executingMissionId === selectedMission.id}
                       isCancelling={cancellingMissionId === selectedMission.id}
+                      isReopening={reopeningMissionId === selectedMission.id}
                       isReplanning={replanningMissionId === selectedMission.id}
                       executeSuccessMessage={executeSuccessMessage}
                       executeError={executeError}
                       cancelSuccessMessage={cancelSuccessMessage}
                       cancelError={cancelError}
+                      reopenSuccessMessage={reopenSuccessMessage}
+                      reopenError={reopenError}
                       replanError={replanError}
                       onExecute={handleExecuteMission}
                       onCancel={handleCancelMission}
+                      onReopen={handleReopenMission}
                       onReplan={handleReplanMission}
                     />
                     <MicroApprovalDrawer
