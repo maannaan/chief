@@ -12,6 +12,11 @@ export const missions = sqliteTable("missions", {
   completedAt: text("completed_at"),
   failureReason: text("failure_reason"),
   cancelledAt: text("cancelled_at"),
+  lastCancelledAt: text("last_cancelled_at"),
+  cancellationCount: integer("cancellation_count").notNull().default(0),
+  reopenedAt: text("reopened_at"),
+  reopenedBy: text("reopened_by"),
+  reopenCount: integer("reopen_count").notNull().default(0),
   workspaceRoot: text("workspace_root"),
   planHash: text("plan_hash"),
   approvedAt: text("approved_at"),
@@ -48,6 +53,7 @@ export const tasks = sqliteTable("tasks", {
   currentTool: text("current_tool"),
   currentApprovalId: text("current_approval_id"),
   createdAt: text("created_at").notNull(),
+  startedAt: text("started_at"),
   completedAt: text("completed_at"),
 }, (table) => [
   index("idx_tasks_mission_id").on(table.missionId),
@@ -105,7 +111,7 @@ export const auditLogs = sqliteTable("audit_logs", {
   targetPathOrCommand: text("target_path_or_command").notNull(),
   approvalId: text("approval_id"),
   approvalDecision: text("approval_decision", {
-    enum: ["AUTO_APPROVED", "HUMAN_APPROVED", "REJECTED", "BLOCKED_POLICY"],
+    enum: ["AUTO_APPROVED", "HUMAN_APPROVED", "REJECTED", "BLOCKED_POLICY", "OPERATOR_ACTION"],
   }).notNull(),
   status: text("status", {
     enum: ["SUCCESS", "FAILED", "BLOCKED", "TIMEOUT"],

@@ -995,10 +995,11 @@ async function runPhase44Stage3Tests() {
     assert.strictEqual(cancelledMission.failureReason, "Mission cancelled by operator.");
     assert.ok(cancelledMission.cancelledAt);
 
-    // Verify task is FAILED with cancellation message
+    // Verify task is FAILED with structured cancellation payload (safe non-uncertain outcome)
     const cancelledTask = cancelledMission.tasks[0];
     assert.strictEqual(cancelledTask.status, "FAILED");
-    assert.strictEqual(cancelledTask.errorMessage, "Task aborted due to mission cancellation.");
+    assert.ok(cancelledTask.errorMessage?.includes('"code":"CANCELLED_WAITING_APPROVAL"'));
+    assert.ok(cancelledTask.errorMessage?.includes('"requiresManualReconciliation":false'));
 
     // Verify approval record in DB was safely expired
     const [afterAppr] = dbCtx.sqlite
@@ -1064,7 +1065,7 @@ async function runPhase44Stage3Tests() {
     assert.strictEqual(err.sideEffectType, "write_file");
     assert.ok(err.reason.includes("External side effects may have occurred and were not undone"));
 
-    // Attempting retry with ordinary confirmed: true is rejected
+    // Attempting retry on a cancelled mission (even if UNCERTAIN_OUTCOME) must be rejected until reopened
     const retryRes = await server.inject({
       method: "POST",
       url: `/api/tasks/${taskId}/retry`,
@@ -1072,7 +1073,7 @@ async function runPhase44Stage3Tests() {
       payload: { confirmed: true },
     });
     assert.strictEqual(retryRes.statusCode, 400);
-    assert.ok(retryRes.body.includes("UNCERTAIN_OUTCOME"));
+    assert.ok(retryRes.body.includes("cancelled"));
   });
 
   await runTest("Late task completion or scheduler loop cannot overwrite cancelled mission state", async () => {
@@ -1117,9 +1118,11 @@ async function runPhase44Stage3Tests() {
     assert.strictEqual(finalMission?.failureReason, "Mission cancelled by operator.");
     assert.ok(finalMission?.cancelledAt);
 
-    // Verify task 2 was never executed
+    // Verify task 2 never started and was reconciled cleanly without uncertain side effects
     const t2 = finalMission?.tasks.find((t) => t.title === "Late Task 2");
-    assert.strictEqual(t2?.status, "PENDING");
+    assert.strictEqual(t2?.status, "FAILED");
+    assert.ok(t2?.errorMessage?.includes('"code":"CANCELLED_NOT_STARTED"'));
+    assert.ok(t2?.errorMessage?.includes('"requiresManualReconciliation":false'));
   });
 
   // Cleanup

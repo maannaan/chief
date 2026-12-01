@@ -321,6 +321,59 @@ export function runDatabaseMigrations(sqlite: DatabaseSync): void {
       throw new Error(`Migration 7 failed and rolled back cleanly: ${(err as Error).message}`);
     }
   }
+
+  // Migration 8: Stage 5.4-D Retry, Cancellation Consistency & Explicit Mission Reopen
+  const checkVersionRow7 = sqlite.prepare("PRAGMA user_version;").get() as Record<string, unknown> | undefined;
+  const versionAfter7 = checkVersionRow7 ? Number(Object.values(checkVersionRow7)[0] ?? 7) : 7;
+
+  if (versionAfter7 < 8) {
+    sqlite.exec("BEGIN IMMEDIATE TRANSACTION;");
+    try {
+      const missionCols = new Set(
+        (sqlite.prepare("PRAGMA table_info(missions);").all() as Array<{ name: string }>).map((c) => c.name)
+      );
+      if (!missionCols.has("last_cancelled_at")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN last_cancelled_at TEXT DEFAULT NULL;");
+      }
+      if (!missionCols.has("cancellation_count")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN cancellation_count INTEGER NOT NULL DEFAULT 0;");
+      }
+      if (!missionCols.has("reopened_at")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN reopened_at TEXT DEFAULT NULL;");
+      }
+      if (!missionCols.has("reopened_by")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN reopened_by TEXT DEFAULT NULL;");
+      }
+      if (!missionCols.has("reopen_count")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN reopen_count INTEGER NOT NULL DEFAULT 0;");
+      }
+
+      const taskCols = new Set(
+        (sqlite.prepare("PRAGMA table_info(tasks);").all() as Array<{ name: string }>).map((c) => c.name)
+      );
+      if (!taskCols.has("started_at")) {
+        sqlite.exec("ALTER TABLE tasks ADD COLUMN started_at TEXT DEFAULT NULL;");
+      }
+
+      // Backfill cancellation history for any previously cancelled missions
+      sqlite.exec(`
+        UPDATE missions
+        SET
+          last_cancelled_at = COALESCE(last_cancelled_at, cancelled_at),
+          cancellation_count = CASE
+            WHEN COALESCE(cancellation_count, 0) = 0 THEN 1
+            ELSE cancellation_count
+          END
+        WHERE cancelled_at IS NOT NULL;
+      `);
+
+      sqlite.exec("PRAGMA user_version = 8;");
+      sqlite.exec("COMMIT;");
+    } catch (err) {
+      sqlite.exec("ROLLBACK;");
+      throw new Error(`Migration 8 failed and rolled back cleanly: ${(err as Error).message}`);
+    }
+  }
 }
 
 export function initDatabase(dbPath?: string): DatabaseContext {

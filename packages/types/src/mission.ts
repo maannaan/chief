@@ -22,6 +22,8 @@ export type ExecutionScope =
   | "verification_only"
   | "full_execution";
 
+export const MAX_TASK_RETRIES = 5;
+
 export interface Task {
   id: string;
   missionId: string;
@@ -38,6 +40,7 @@ export interface Task {
   currentTool?: string | null;
   currentApprovalId?: string | null;
   createdAt: string;
+  startedAt?: string | null;
   completedAt?: string;
 }
 
@@ -50,6 +53,11 @@ export interface Mission {
   tasks: Task[];
   failureReason?: string | null;
   cancelledAt?: string | null;
+  lastCancelledAt?: string | null;
+  cancellationCount?: number;
+  reopenedAt?: string | null;
+  reopenedBy?: string | null;
+  reopenCount?: number;
   workspaceRoot?: string | null;
   planHash?: string | null;
   approvedAt?: string | null;
@@ -115,9 +123,36 @@ export interface UncertainOutcomePayload {
   targetPathOrCommand?: string;
 }
 
+export interface DependencyBlockedPayload {
+  code: "DEPENDENCY_BLOCKED";
+  failedDepId: string;
+  reason: string;
+  sideEffectType: "none";
+  requiresManualReconciliation: false;
+}
+
+export type CancelledLifecycleCode =
+  | "CANCELLED_NOT_STARTED"
+  | "CANCELLED_WAITING_APPROVAL"
+  | "CANCELLED_READ_ONLY";
+
+export interface CancelledLifecyclePayload {
+  code: CancelledLifecycleCode;
+  reason: string;
+  sideEffectType: "none";
+  requiresManualReconciliation: false;
+  abortedAt: string;
+  previousTaskStatus?: TaskStatus;
+  toolName?: string;
+}
+
 export interface MissionApprovalRequest {
   workspaceRoot: string;
   executionScope?: ExecutionScope;
+}
+
+export interface MissionReopenRequest {
+  confirmed: boolean;
 }
 
 export interface TaskRetryRequest {

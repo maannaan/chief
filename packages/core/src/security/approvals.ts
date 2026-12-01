@@ -138,74 +138,148 @@ export class ApprovalEngine {
     expectedPayload?: string;
   }): Promise<ApprovalRequest> {
     const { approvalId, decision, expectedPayload } = input;
-
-    const [record] = await this.dbCtx.db
-      .select()
-      .from(approvals)
-      .where(eq(approvals.id, approvalId));
-
-    if (!record) {
-      throw new EntityNotFoundError("ApprovalRequest", approvalId);
-    }
-
     const now = new Date();
-
-    // 1. Check Expiration
-    if (new Date(record.expiresAt) <= now) {
-      if (record.status === "PENDING") {
-        await this.dbCtx.db
-          .update(approvals)
-          .set({ status: "EXPIRED" })
-          .where(eq(approvals.id, approvalId));
-      }
-      throw new SecurityBoundaryError(
-        `Approval request '${approvalId}' expired at ${record.expiresAt} and cannot be processed.`
-      );
-    }
-
-    // 2. State Guard
-    if (record.status !== "PENDING") {
-      throw new SecurityBoundaryError(
-        `Approval request '${approvalId}' cannot be resolved; current status is '${record.status}'.`
-      );
-    }
-
-    // 3. Payload Integrity Check (Anti-Tampering)
-    if (expectedPayload !== undefined) {
-      if (
-        computePayloadHash(expectedPayload) !== record.payloadHash &&
-        expectedPayload !== record.payload
-      ) {
-        throw new SecurityBoundaryError(
-          `Payload verification failed: Action payload has been modified since approval request was created.`
-        );
-      }
-    }
-
     const respondedAt = now.toISOString();
 
-    const [updated] = await this.dbCtx.db
-      .update(approvals)
-      .set({
-        status: decision,
-        respondedAt,
-      })
-      .where(eq(approvals.id, approvalId))
-      .returning();
+    this.dbCtx.sqlite.exec("BEGIN IMMEDIATE TRANSACTION;");
+    let updatedRow: any;
+    try {
+      const record = this.dbCtx.sqlite
+        .prepare("SELECT * FROM approvals WHERE id = ?")
+        .get(approvalId) as any;
+
+      if (!record) {
+        throw new EntityNotFoundError("ApprovalRequest", approvalId);
+      }
+
+      // 1. Check Expiration (persisting EXPIRED atomically if expired while PENDING)
+      if (new Date(record.expires_at) <= now) {
+        if (record.status === "PENDING") {
+          this.dbCtx.sqlite
+            .prepare("UPDATE approvals SET status = 'EXPIRED' WHERE id = ? AND status = 'PENDING'")
+            .run(approvalId);
+          this.dbCtx.sqlite.exec("COMMIT;");
+        } else {
+          this.dbCtx.sqlite.exec("ROLLBACK;");
+        }
+        throw new SecurityBoundaryError(
+          `Approval request '${approvalId}' expired at ${record.expires_at} and cannot be processed.`
+        );
+      }
+
+      // 2. State Guard
+      if (record.status !== "PENDING") {
+        throw new SecurityBoundaryError(
+          `Approval request '${approvalId}' cannot be resolved; current status is '${record.status}'.`
+        );
+      }
+
+      // 3. Lifecycle Race Guard: fail closed if task/mission was cancelled, failed, or superseded
+      const taskRow = this.dbCtx.sqlite
+        .prepare(
+          "SELECT id, mission_id, status, current_approval_id FROM tasks WHERE id = ?"
+        )
+        .get(record.task_id) as
+        | {
+            id: string;
+            mission_id: string;
+            status: string;
+            current_approval_id: string | null;
+          }
+        | undefined;
+
+      if (taskRow) {
+        const missionRow = this.dbCtx.sqlite
+          .prepare("SELECT id, status, cancelled_at FROM missions WHERE id = ?")
+          .get(taskRow.mission_id) as
+          | { id: string; status: string; cancelled_at: string | null }
+          | undefined;
+
+        if (
+          missionRow &&
+          (missionRow.cancelled_at ||
+            missionRow.status === "FAILED" ||
+            missionRow.status === "COMPLETED")
+        ) {
+          throw new SecurityBoundaryError(
+            `Approval request '${approvalId}' cannot be resolved because parent mission '${missionRow.id}' is ${
+              missionRow.cancelled_at ? "cancelled" : missionRow.status
+            }.`
+          );
+        }
+
+        if (taskRow.status === "FAILED" || taskRow.status === "DONE") {
+          throw new SecurityBoundaryError(
+            `Approval request '${approvalId}' cannot be resolved because task '${taskRow.id}' is in terminal '${taskRow.status}' status.`
+          );
+        }
+
+        if (taskRow.current_approval_id && taskRow.current_approval_id !== approvalId) {
+          throw new SecurityBoundaryError(
+            `Approval request '${approvalId}' has been superseded by '${taskRow.current_approval_id}'.`
+          );
+        }
+      }
+
+      // 4. Payload Integrity Check (Anti-Tampering)
+      if (expectedPayload !== undefined) {
+        if (
+          computePayloadHash(expectedPayload) !== record.payload_hash &&
+          expectedPayload !== record.payload
+        ) {
+          throw new SecurityBoundaryError(
+            `Payload verification failed: Action payload has been modified since approval request was created.`
+          );
+        }
+      }
+
+      // 5. Atomic Conditional Transition
+      const upd = this.dbCtx.sqlite
+        .prepare(
+          "UPDATE approvals SET status = ?, responded_at = ? WHERE id = ? AND status = 'PENDING'"
+        )
+        .run(decision, respondedAt, approvalId);
+
+      if (upd.changes !== 1) {
+        throw new SecurityBoundaryError(
+          `Approval request '${approvalId}' could not be updated due to concurrent state change.`
+        );
+      }
+
+      updatedRow = this.dbCtx.sqlite
+        .prepare("SELECT * FROM approvals WHERE id = ?")
+        .get(approvalId);
+
+      this.dbCtx.sqlite.exec("COMMIT;");
+    } catch (err) {
+      // Only rollback if transaction is still open (expired branch may have committed EXPIRED status)
+      try {
+        if (this.dbCtx.sqlite.isTransaction) {
+          this.dbCtx.sqlite.exec("ROLLBACK;");
+        }
+      } catch {
+        try {
+          this.dbCtx.sqlite.exec("ROLLBACK;");
+        } catch {
+          // already rolled back or committed
+        }
+      }
+      throw err;
+    }
 
     return {
-      id: updated.id,
-      taskId: updated.taskId,
-      actionType: updated.actionType as "file_write" | "command_exec" | "network_request",
-      description: updated.description,
-      payload: updated.payload,
-      payloadHash: updated.payloadHash,
-      workspaceRoot: updated.workspaceRoot,
-      riskLevel: updated.riskLevel as RiskLevel,
-      status: updated.status as ApprovalStatus,
-      createdAt: updated.createdAt,
-      expiresAt: updated.expiresAt,
-      respondedAt: updated.respondedAt ?? undefined,
+      id: updatedRow.id,
+      taskId: updatedRow.task_id,
+      actionType: updatedRow.action_type as "file_write" | "command_exec" | "network_request",
+      description: updatedRow.description,
+      payload: updatedRow.payload,
+      payloadHash: updatedRow.payload_hash,
+      workspaceRoot: updatedRow.workspace_root,
+      riskLevel: updatedRow.risk_level as RiskLevel,
+      status: updatedRow.status as ApprovalStatus,
+      createdAt: updatedRow.created_at,
+      expiresAt: updatedRow.expires_at,
+      respondedAt: updatedRow.responded_at ?? undefined,
     };
   }
 

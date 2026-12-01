@@ -6,6 +6,7 @@ import type {
   TaskStatus,
   ExecutionScope,
   TaskRetryRequest,
+  MissionReopenRequest,
   ToolName,
 } from "@chief/types";
 import {
@@ -410,6 +411,9 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
       if (err instanceof EntityNotFoundError) {
         return reply.status(404).send({ error: "NotFound", message: err.message });
       }
+      if (err && typeof err === "object" && ((err as any).name === "ConflictError" || (err as any).name === "LeaseIntegrityError")) {
+        return reply.status(409).send({ error: (err as any).name === "LeaseIntegrityError" ? "LeaseIntegrityError" : "Conflict", message: (err as any).message });
+      }
       if (err instanceof InvalidStateTransitionError) {
         return reply.status(400).send({ error: "InvalidStateTransition", message: err.message });
       }
@@ -607,6 +611,9 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
       if (err instanceof EntityNotFoundError) {
         return reply.status(404).send({ error: "NotFound", message: err.message });
       }
+      if (err && typeof err === "object" && ((err as any).name === "ConflictError" || (err as any).name === "LeaseIntegrityError")) {
+        return reply.status(409).send({ error: (err as any).name === "LeaseIntegrityError" ? "LeaseIntegrityError" : "Conflict", message: (err as any).message });
+      }
       if (err instanceof InvalidStateTransitionError) {
         return reply.status(400).send({ error: "InvalidStateTransition", message: err.message });
       }
@@ -702,11 +709,55 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
       if (err instanceof EntityNotFoundError) {
         return reply.status(404).send({ error: "NotFound", message: err.message });
       }
+      if (err && typeof err === "object" && ((err as any).name === "ConflictError" || (err as any).name === "LeaseIntegrityError")) {
+        return reply.status(409).send({ error: (err as any).name === "LeaseIntegrityError" ? "LeaseIntegrityError" : "Conflict", message: (err as any).message });
+      }
       if (err instanceof InvalidStateTransitionError) {
         return reply.status(400).send({ error: "InvalidStateTransition", message: err.message });
       }
       const message = err instanceof Error ? err.message : "Cancellation failed";
       return reply.status(400).send({ error: "CancellationError", message });
+    }
+  });
+
+  // POST /api/missions/:id/reopen - Explicitly reopen a cancelled mission into PLANNING
+  fastify.post<{
+    Params: { id: string };
+    Body: MissionReopenRequest;
+  }>("/api/missions/:id/reopen", async (request, reply) => {
+    const operatorIdentity = await resolveRouteOperatorIdentity(request, reply, options);
+    if (!operatorIdentity) {
+      return;
+    }
+
+    try {
+      const reopened = options.executionEngine
+        ? await options.executionEngine.reopenMission(
+            request.params.id,
+            request.body ?? { confirmed: false },
+            operatorIdentity.approvedBy
+          )
+        : await missionManager.reopenMission(
+            request.params.id,
+            request.body ?? { confirmed: false },
+            operatorIdentity.approvedBy
+          );
+      return reply.status(200).send(reopened);
+    } catch (err) {
+      if (err instanceof EntityNotFoundError) {
+        return reply.status(404).send({ error: "NotFound", message: err.message });
+      }
+      if (err && typeof err === "object" && ((err as any).name === "ConflictError" || (err as any).name === "LeaseIntegrityError")) {
+        return reply.status(409).send({ error: (err as any).name === "LeaseIntegrityError" ? "LeaseIntegrityError" : "Conflict", message: (err as any).message });
+      }
+      if (err instanceof InvalidStateTransitionError) {
+        return reply.status(400).send({ error: "InvalidStateTransition", message: err.message });
+      }
+      if (err instanceof SecurityBoundaryError) {
+        return reply.status(400).send({ error: "SecurityError", message: err.message });
+      }
+      const message = err instanceof Error ? err.message : "Reopen failed";
+      return reply.status(400).send({ error: "ReopenError", message });
     }
   });
 
@@ -738,6 +789,9 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
     } catch (err) {
       if (err instanceof EntityNotFoundError) {
         return reply.status(404).send({ error: "NotFound", message: err.message });
+      }
+      if (err && typeof err === "object" && ((err as any).name === "ConflictError" || (err as any).name === "LeaseIntegrityError")) {
+        return reply.status(409).send({ error: (err as any).name === "LeaseIntegrityError" ? "LeaseIntegrityError" : "Conflict", message: (err as any).message });
       }
       if (err instanceof InvalidStateTransitionError) {
         return reply.status(400).send({ error: "InvalidStateTransition", message: err.message });

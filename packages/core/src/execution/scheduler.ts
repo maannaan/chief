@@ -22,53 +22,21 @@ import type { ExecutionEngine } from "./engine.js";
 import { computePlanHash, PlanValidationError } from "./plan-hash.js";
 import { SecurityBoundaryError, type WorkspaceRegistry } from "../security/jail.js";
 import { redactSensitiveCredentials, type AuditLogger } from "../security/audit.js";
-
-const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<ToolName>([
-  "list_directory",
-  "read_file",
-  "search_files",
-  "inspect_diff",
-]);
-
-function isUncertainErrorMessage(errorMessage: unknown): boolean {
-  if (typeof errorMessage !== "string") return false;
-  return (
-    errorMessage.includes('"code":"UNCERTAIN_OUTCOME"') ||
-    errorMessage.includes('"code": "UNCERTAIN_OUTCOME"')
-  );
-}
-
-function hasValidActiveLeaseRow(row: any, nowMs: number): boolean {
-  if (!row) return false;
-  const hasOwner =
-    typeof row.execution_lease_owner === "string" &&
-    row.execution_lease_owner.trim().length > 0;
-  const parsedExpiry =
-    typeof row.execution_lease_expires_at === "string" &&
-    row.execution_lease_expires_at.trim().length > 0
-      ? Date.parse(row.execution_lease_expires_at)
-      : NaN;
-  return hasOwner && Number.isFinite(parsedExpiry) && parsedExpiry > nowMs;
-}
+import {
+  READ_ONLY_TOOLS,
+  isUncertainErrorMessage,
+  buildDependencyBlockedPayload,
+  buildUncertainOutcomePayload,
+  buildCancelledLifecyclePayload,
+  ConflictError,
+  LeaseIntegrityError,
+  hasValidActiveLeaseRow,
+} from "../mission/lifecycle-payloads.js";
 
 export const LEASE_TTL_MS = 30000; // 30 seconds
 export const HEARTBEAT_INTERVAL_MS = 10000; // 10 seconds
 
-export { ExecutionLease };
-
-export class ConflictError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "ConflictError";
-  }
-}
-
-export class LeaseIntegrityError extends ConflictError {
-  constructor(message: string) {
-    super(message);
-    this.name = "LeaseIntegrityError";
-  }
-}
+export { ExecutionLease, ConflictError, LeaseIntegrityError };
 
 export interface ExecuteMissionOptions {
   missionId: string;
@@ -281,7 +249,7 @@ export class SequentialDagScheduler {
       // Re-read task definitions directly inside this transaction to confirm no tasks were modified since preflight/approval
       const taskRows = dbCtx.sqlite
         .prepare(
-          `SELECT id, sequence_order, agent_role, title, description, dependencies, expected_output
+          `SELECT id, status, sequence_order, agent_role, title, description, dependencies, expected_output
            FROM tasks WHERE mission_id = ? ORDER BY sequence_order ASC, id ASC;`
         )
         .all(missionId) as any[];
@@ -314,6 +282,17 @@ export class SequentialDagScheduler {
       if (currentComputedHash !== boundPlanHash) {
         throw new SecurityBoundaryError(
           `Plan hash mismatch at atomic execution boundary: Persisted tasks have been modified since preflight (current: '${currentComputedHash}', approved: '${boundPlanHash}'). Entry into execution aborted.`
+        );
+      }
+
+      // Preflight: refuse to start or resume execution while unresolved FAILED tasks remain
+      const unresolvedFailedTasks = taskRows.filter((t) => t.status === "FAILED");
+      if (unresolvedFailedTasks.length > 0) {
+        throw new InvalidStateTransitionError(
+          "mission",
+          missionId,
+          row.status,
+          `Cannot execute mission while ${unresolvedFailedTasks.length} failed task(s) remain unresolved: ${unresolvedFailedTasks.map((t) => t.id).join(", ")}. Retry or resolve failed tasks first.`
         );
       }
 
@@ -530,126 +509,303 @@ export class SequentialDagScheduler {
   }
 
   /**
-   * Cancels in-flight mission execution and marks state safely.
+   * Cancels in-flight mission execution and marks state safely inside one SQLite transaction.
+   * - Reconciles IN_PROGRESS (fail-closed via READ_ONLY_TOOLS), VERIFYING (UNCERTAIN_OUTCOME),
+   *   WAITING_APPROVAL (expires PENDING/APPROVED approvals; fail-closed if CONSUMED), and PENDING (CANCELLED_NOT_STARTED).
+   * - Releases lease and increments execution_lease_token monotonically to fence stale workers.
+   * - Records atomic audit log with approvalDecision: "OPERATOR_ACTION".
    */
   public async cancelMission(
     missionId: string,
     operatorSubject?: string
   ): Promise<Mission> {
-    const mission = await this.missionManager.getMission(missionId);
-    if (!mission) {
-      throw new EntityNotFoundError("Mission", missionId);
-    }
+    const dbCtx = this.missionManager["dbCtx"];
+    const now = new Date().toISOString();
+    const pendingEvents: Array<
+      | { type: "task_status"; taskId: string; status: TaskStatus; timestamp: string }
+      | { type: "mission_status"; missionId: string; status: MissionStatus; timestamp: string }
+    > = [];
 
-    if (mission.status === "COMPLETED" || mission.status === "FAILED") {
-      throw new InvalidStateTransitionError(
-        "mission",
-        missionId,
-        mission.status,
-        "Cannot cancel a terminal mission."
+    dbCtx.sqlite.exec("BEGIN IMMEDIATE TRANSACTION;");
+    try {
+      const missionRow = dbCtx.sqlite
+        .prepare(
+          `SELECT id, status, cancelled_at, plan_hash, workspace_root,
+                  execution_lease_owner, execution_lease_token
+           FROM missions WHERE id = ?`
+        )
+        .get(missionId) as any;
+
+      if (!missionRow) {
+        throw new EntityNotFoundError("Mission", missionId);
+      }
+
+      if (
+        missionRow.cancelled_at ||
+        missionRow.status === "COMPLETED" ||
+        missionRow.status === "FAILED"
+      ) {
+        throw new InvalidStateTransitionError(
+          "mission",
+          missionId,
+          missionRow.status,
+          missionRow.cancelled_at
+            ? "Mission has already been cancelled."
+            : "Cannot cancel a terminal mission."
+        );
+      }
+
+      const taskRows = dbCtx.sqlite
+        .prepare("SELECT * FROM tasks WHERE mission_id = ? ORDER BY sequence_order ASC, id ASC")
+        .all(missionId) as any[];
+
+      const counts = {
+        inProgressUncertain: 0,
+        inProgressReadOnly: 0,
+        verifyingUncertain: 0,
+        waitingApprovalCancelled: 0,
+        waitingApprovalUncertain: 0,
+        pendingCancelled: 0,
+        pendingUncertain: 0,
+        preservedDoneOrFailed: 0,
+      };
+
+      const expireTaskApprovalsStmt = dbCtx.sqlite.prepare(
+        `UPDATE approvals
+         SET status = 'EXPIRED', responded_at = COALESCE(responded_at, ?)
+         WHERE task_id = ? AND status IN ('PENDING', 'APPROVED')`
       );
+
+      for (const t of taskRows) {
+        if (t.status === "DONE" || t.status === "FAILED") {
+          counts.preservedDoneOrFailed++;
+          continue;
+        }
+
+        let errorPayload: string;
+
+        if (t.status === "IN_PROGRESS") {
+          const isKnownReadOnly =
+            typeof t.current_tool === "string" && READ_ONLY_TOOLS.has(t.current_tool);
+          if (isKnownReadOnly) {
+            counts.inProgressReadOnly++;
+            errorPayload = buildCancelledLifecyclePayload({
+              code: "CANCELLED_READ_ONLY",
+              reason: `Task aborted due to mission cancellation while running read-only tool '${t.current_tool}'. No workspace side effects occurred.`,
+              abortedAt: now,
+              previousTaskStatus: "IN_PROGRESS",
+              toolName: t.current_tool,
+            });
+          } else {
+            counts.inProgressUncertain++;
+            errorPayload = buildUncertainOutcomePayload({
+              reason:
+                "Task aborted due to mission cancellation while in-flight. External side effects may have occurred and were not undone.",
+              timestamp: now,
+              sideEffectType: t.current_tool ?? "unknown",
+              toolName: t.current_tool ?? null,
+              previousTaskStatus: "IN_PROGRESS",
+              aborted: true,
+            });
+          }
+        } else if (t.status === "VERIFYING") {
+          counts.verifyingUncertain++;
+          errorPayload = buildUncertainOutcomePayload({
+            reason:
+              "Task aborted due to mission cancellation during verification. Workspace and verification state could not be verified.",
+            timestamp: now,
+            sideEffectType: t.current_tool ?? "verification",
+            toolName: t.current_tool ?? null,
+            previousTaskStatus: "VERIFYING",
+            aborted: true,
+          });
+        } else if (t.status === "WAITING_APPROVAL") {
+          const apprRow = t.current_approval_id
+            ? (dbCtx.sqlite
+                .prepare("SELECT id, status FROM approvals WHERE id = ?")
+                .get(t.current_approval_id) as { id: string; status: string } | undefined)
+            : undefined;
+
+          if (apprRow && apprRow.status === "CONSUMED") {
+            counts.waitingApprovalUncertain++;
+            errorPayload = buildUncertainOutcomePayload({
+              reason:
+                "Task aborted due to mission cancellation after micro-approval consumption. External side effects may have occurred.",
+              timestamp: now,
+              sideEffectType: t.current_tool ?? "unknown",
+              toolName: t.current_tool ?? null,
+              previousTaskStatus: "WAITING_APPROVAL",
+              aborted: true,
+            });
+          } else {
+            expireTaskApprovalsStmt.run(now, t.id);
+            counts.waitingApprovalCancelled++;
+            errorPayload = buildCancelledLifecyclePayload({
+              code: "CANCELLED_WAITING_APPROVAL",
+              reason: "Task aborted due to mission cancellation while awaiting micro-approval.",
+              abortedAt: now,
+              previousTaskStatus: "WAITING_APPROVAL",
+              toolName: t.current_tool ?? null,
+            });
+          }
+        } else if (t.status === "PENDING") {
+          const consumedRow = dbCtx.sqlite
+            .prepare(
+              "SELECT id FROM approvals WHERE task_id = ? AND status = 'CONSUMED' LIMIT 1"
+            )
+            .get(t.id);
+          const neverStarted =
+            !t.started_at && !t.current_tool && !t.current_approval_id && !consumedRow;
+
+          expireTaskApprovalsStmt.run(now, t.id);
+
+          if (neverStarted) {
+            counts.pendingCancelled++;
+            errorPayload = buildCancelledLifecyclePayload({
+              code: "CANCELLED_NOT_STARTED",
+              reason: "Task did not start before mission cancellation.",
+              abortedAt: now,
+              previousTaskStatus: "PENDING",
+            });
+          } else {
+            counts.pendingUncertain++;
+            errorPayload = buildUncertainOutcomePayload({
+              reason:
+                "Pending task carried prior execution or approval state when mission was cancelled. Treated conservatively as uncertain.",
+              timestamp: now,
+              sideEffectType: t.current_tool ?? "unknown",
+              toolName: t.current_tool ?? null,
+              previousTaskStatus: "PENDING",
+              aborted: true,
+            });
+          }
+        } else {
+          errorPayload = buildUncertainOutcomePayload({
+            reason: `Task in unexpected state '${t.status}' aborted during cancellation.`,
+            timestamp: now,
+            sideEffectType: t.current_tool ?? "unknown",
+            toolName: t.current_tool ?? null,
+            aborted: true,
+          });
+        }
+
+        const taskUpdate = dbCtx.sqlite
+          .prepare(
+            "UPDATE tasks SET status = 'FAILED', error_message = ?, completed_at = ? WHERE id = ? AND status = ?"
+          )
+          .run(errorPayload, now, t.id, t.status);
+
+        if (taskUpdate.changes === 1) {
+          pendingEvents.push({
+            type: "task_status",
+            taskId: t.id,
+            status: "FAILED",
+            timestamp: now,
+          });
+        }
+      }
+
+      const mUpdate = dbCtx.sqlite
+        .prepare(`
+          UPDATE missions
+          SET
+            status = 'FAILED',
+            cancelled_at = ?,
+            last_cancelled_at = ?,
+            cancellation_count = COALESCE(cancellation_count, 0) + 1,
+            failure_reason = 'Mission cancelled by operator.',
+            completed_at = ?,
+            execution_lease_owner = NULL,
+            execution_lease_expires_at = NULL,
+            execution_lease_token = COALESCE(execution_lease_token, 0) + 1,
+            execution_heartbeat_at = ?
+          WHERE id = ?
+            AND cancelled_at IS NULL
+            AND status IN ('DRAFT', 'PLANNING', 'EXECUTING', 'WAITING_APPROVAL');
+        `)
+        .run(now, now, now, now, missionId);
+
+      if (mUpdate.changes !== 1) {
+        throw new InvalidStateTransitionError(
+          "mission",
+          missionId,
+          missionRow.status,
+          "Failed to cancel mission due to concurrent state transition."
+        );
+      }
+
+      pendingEvents.push({
+        type: "mission_status",
+        missionId,
+        status: "FAILED",
+        timestamp: now,
+      });
+
+      const canonicalWorkspace = (() => {
+        if (!missionRow.workspace_root || typeof missionRow.workspace_root !== "string") {
+          return process.cwd();
+        }
+        try {
+          return fs.realpathSync(missionRow.workspace_root);
+        } catch {
+          return missionRow.workspace_root;
+        }
+      })();
+
+      const prevToken = Number(missionRow.execution_lease_token ?? 0);
+      const rawSummary = redactSensitiveCredentials(
+        JSON.stringify({
+          operatorSubject,
+          cancelledAt: now,
+          previousStatus: missionRow.status,
+          previousLeaseOwner: missionRow.execution_lease_owner ?? null,
+          previousFencingToken: prevToken,
+          newFencingToken: prevToken + 1,
+          reconciledCounts: counts,
+        })
+      );
+      const boundedSummary =
+        rawSummary.length > 20 * 1024
+          ? rawSummary.slice(0, 20 * 1024) + "\n...[audit output truncated]"
+          : rawSummary;
+
+      dbCtx.sqlite
+        .prepare(`
+          INSERT INTO audit_logs (
+            id, mission_id, task_id, agent_role, tool_name, operation,
+            workspace_root, target_path_or_command, approval_id, approval_decision,
+            status, block_reason, exit_code, output_summary, started_at, completed_at, duration_ms
+          ) VALUES (?, ?, 'mission_root', 'reviewer', 'execute_approved_command', 'mission_cancellation', ?, ?, NULL, 'OPERATOR_ACTION', 'FAILED', 'Mission cancelled by operator.', NULL, ?, ?, ?, 0);
+        `)
+        .run(
+          `audit_${randomUUID()}`,
+          missionId,
+          canonicalWorkspace,
+          missionRow.plan_hash ?? missionId,
+          boundedSummary,
+          now,
+          now
+        );
+
+      dbCtx.sqlite.exec("COMMIT;");
+    } catch (err) {
+      try {
+        dbCtx.sqlite.exec("ROLLBACK;");
+      } catch {
+        // Ignore rollback errors if transaction was already closed
+      }
+      throw err;
     }
 
-    // Signal abort to any active in-flight execution loop
+    // Signal abort to any active in-flight in-process execution loop after durable commit
     const controller = this.abortControllers.get(missionId);
     if (controller) {
       controller.abort();
     }
 
-    const now = new Date().toISOString();
-
-    // Mark active in-progress or waiting tasks as failed with precise uncertain-outcome audit
-    for (const t of mission.tasks) {
-      if (t.status === "IN_PROGRESS" || t.status === "WAITING_APPROVAL") {
-        const isMutating =
-          t.currentTool === "write_file" ||
-          t.currentTool === "execute_approved_command" ||
-          t.currentTool === "run_approved_verification";
-
-        const errorPayload =
-          isMutating && t.status === "IN_PROGRESS"
-            ? JSON.stringify({
-                code: "UNCERTAIN_OUTCOME",
-                reason:
-                  "Task aborted due to mission cancellation while in-flight. External side effects may have occurred and were not undone.",
-                sideEffectType: t.currentTool ?? "unknown",
-                requiresManualReconciliation: true,
-                abortedAt: now,
-              })
-            : "Task aborted due to mission cancellation.";
-
-        await this.missionManager["dbCtx"].db
-          .update(tasks)
-          .set({
-            status: "FAILED",
-            errorMessage: errorPayload,
-            completedAt: now,
-          })
-          .where(eq(tasks.id, t.id));
-
-        // If the task was waiting for approval, expire the pending approval in SQLite
-        if (t.currentApprovalId) {
-          await this.missionManager["dbCtx"].db
-            .update(approvals)
-            .set({
-              status: "EXPIRED",
-              respondedAt: now,
-            })
-            .where(eq(approvals.id, t.currentApprovalId));
-        }
-
-        this.missionManager["emitEvent"]({
-          type: "task_status",
-          taskId: t.id,
-          status: "FAILED",
-          timestamp: now,
-        });
-      }
+    for (const evt of pendingEvents) {
+      this.missionManager["emitEvent"](evt);
     }
-
-    // Atomically transition mission to FAILED with cancelledAt and clear lease
-    await this.missionManager["dbCtx"].db
-      .update(missions)
-      .set({
-        status: "FAILED",
-        cancelledAt: now,
-        failureReason: "Mission cancelled by operator.",
-        completedAt: now,
-        executionLeaseOwner: null,
-        executionLeaseExpiresAt: null,
-      })
-      .where(eq(missions.id, missionId));
-
-    this.missionManager["emitEvent"]({
-      type: "mission_status",
-      missionId,
-      status: "FAILED",
-      timestamp: now,
-    });
-
-    const canonicalWorkspace = mission.workspaceRoot
-      ? fs.realpathSync(mission.workspaceRoot)
-      : process.cwd();
-
-    await this.auditLogger.log({
-      missionId,
-      taskId: "mission_root",
-      agentRole: "reviewer",
-      toolName: "execute_approved_command",
-      operation: "mission_cancellation",
-      workspaceRoot: canonicalWorkspace,
-      targetPathOrCommand: mission.planHash ?? missionId,
-      approvalDecision: "HUMAN_APPROVED",
-      status: "FAILED",
-      blockReason: "Mission cancelled by operator.",
-      outputSummary: JSON.stringify({
-        operatorSubject,
-        cancelledAt: now,
-      }),
-      startedAt: now,
-      completedAt: now,
-      durationMs: 0,
-    });
 
     this.activeExecutions.delete(missionId);
     this.abortControllers.delete(missionId);
@@ -1388,28 +1544,46 @@ export class SequentialDagScheduler {
         if (depCheck.hasFailedDependency) {
           assertFenced("committing dependency failure");
 
-          // Blocked by failed prerequisite
-          const failMsg = `Blocked: Prerequisite dependency '${depCheck.failedDepId}' failed.`;
+          // Blocked by failed prerequisite — persist structured zero-side-effect dependency block
+          const failPayload = buildDependencyBlockedPayload(depCheck.failedDepId!);
+          const blockedAt = new Date().toISOString();
           await this.missionManager["dbCtx"].db
             .update(tasks)
             .set({
               status: "FAILED",
-              errorMessage: failMsg,
-              completedAt: new Date().toISOString(),
+              errorMessage: failPayload,
+              completedAt: blockedAt,
             })
             .where(eq(tasks.id, currentTask.id));
+
+          await this.auditLogger.log({
+            missionId,
+            taskId: currentTask.id,
+            agentRole: currentTask.agentRole,
+            toolName: "execute_approved_command",
+            operation: "task_dependency_blocked",
+            workspaceRoot: approvedCanonicalWorkspace,
+            targetPathOrCommand: depCheck.failedDepId ?? currentTask.id,
+            approvalDecision: "BLOCKED_POLICY",
+            status: "FAILED",
+            blockReason: `Blocked: Prerequisite dependency '${depCheck.failedDepId}' failed.`,
+            outputSummary: failPayload,
+            startedAt: blockedAt,
+            completedAt: blockedAt,
+            durationMs: 0,
+          });
 
           this.missionManager["emitEvent"]({
             type: "task_status",
             taskId: currentTask.id,
             status: "FAILED",
-            timestamp: new Date().toISOString(),
+            timestamp: blockedAt,
           });
 
           await this.missionManager.transitionMissionStatus(
             missionId,
             "FAILED",
-            `Task '${currentTask.id}' failed: ${failMsg}`
+            `Task '${currentTask.id}' failed: Blocked: Prerequisite dependency '${depCheck.failedDepId}' failed.`
           );
           return (await this.missionManager.getMission(missionId))!;
         }

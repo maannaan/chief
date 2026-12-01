@@ -4,6 +4,7 @@ import type {
   AuditLogEntry,
   ExecutionScope,
   Mission,
+  MissionReopenRequest,
   Task,
   TaskRetryRequest,
 } from "@chief/types";
@@ -194,9 +195,20 @@ export class ExecutionEngine {
   public async retryTask(
     taskId: string,
     request: TaskRetryRequest,
-    _operatorSubject?: string
+    operatorSubject?: string
   ): Promise<Task> {
-    return this.missionManager.retryTask(taskId, request);
+    return this.missionManager.retryTask(taskId, request, operatorSubject);
+  }
+
+  /**
+   * Explicitly reopens a cancelled mission into PLANNING, preserving cancellation history and clearing old approvals.
+   */
+  public async reopenMission(
+    missionId: string,
+    request: MissionReopenRequest,
+    operatorSubject?: string
+  ): Promise<Mission> {
+    return this.missionManager.reopenMission(missionId, request, operatorSubject);
   }
 
   /**

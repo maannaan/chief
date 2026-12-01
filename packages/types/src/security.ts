@@ -99,7 +99,8 @@ export type ApprovalDecision =
   | "AUTO_APPROVED"
   | "HUMAN_APPROVED"
   | "REJECTED"
-  | "BLOCKED_POLICY";
+  | "BLOCKED_POLICY"
+  | "OPERATOR_ACTION";
 
 export type ExecutionStatus = "SUCCESS" | "FAILED" | "BLOCKED" | "TIMEOUT";
 
