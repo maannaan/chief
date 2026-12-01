@@ -192,7 +192,7 @@ async function runPhase44Stage1Tests() {
 
     const versionRow = sqlite.prepare("PRAGMA user_version;").get() as Record<string, unknown>;
     const version = Number(Object.values(versionRow)[0]);
-    assert.strictEqual(version, 6, "Fresh database must reach user_version 6");
+    assert.ok(version >= 6, `Fresh database must reach at least user_version 6 (got ${version})`);
 
     // Verify tasks table columns
     const taskCols = (sqlite.prepare("PRAGMA table_info(tasks);").all() as Array<{ name: string; type: string; dflt_value: unknown }>)
@@ -356,9 +356,9 @@ async function runPhase44Stage1Tests() {
     // 3. Run migration to v6
     runDatabaseMigrations(sqlite);
 
-    // Verify version updated to 6
+    // Verify version updated to at least 6
     const postVer = Number(Object.values(sqlite.prepare("PRAGMA user_version;").get() as any)[0]);
-    assert.strictEqual(postVer, 6);
+    assert.ok(postVer >= 6, `Upgraded database must reach at least user_version 6 (got ${postVer})`);
 
     // 4. Verify pre-existing data was preserved untouched
     const missionRow = sqlite.prepare("SELECT * FROM missions WHERE id = 'mission_v5_1'").get() as any;
@@ -398,7 +398,7 @@ async function runPhase44Stage1Tests() {
     runDatabaseMigrations(sqlite);
 
     const ver1 = Number(Object.values(sqlite.prepare("PRAGMA user_version;").get() as any)[0]);
-    assert.strictEqual(ver1, 6);
+    assert.ok(ver1 >= 6, `Initial migration must reach at least user_version 6 (got ${ver1})`);
 
     // Run again
     assert.doesNotThrow(() => {
@@ -406,7 +406,7 @@ async function runPhase44Stage1Tests() {
     });
 
     const ver2 = Number(Object.values(sqlite.prepare("PRAGMA user_version;").get() as any)[0]);
-    assert.strictEqual(ver2, 6);
+    assert.strictEqual(ver2, ver1, "Idempotent re-run must keep user_version constant");
 
     sqlite.close();
   });

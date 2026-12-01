@@ -285,6 +285,42 @@ export function runDatabaseMigrations(sqlite: DatabaseSync): void {
       throw new Error(`Migration 6 failed and rolled back cleanly: ${(err as Error).message}`);
     }
   }
+
+  // Migration 7: Stage 5.4-C1 Persistent Execution Lease Foundation
+  const checkVersionRow6 = sqlite.prepare("PRAGMA user_version;").get() as Record<string, unknown> | undefined;
+  const versionAfter6 = checkVersionRow6 ? Number(Object.values(checkVersionRow6)[0] ?? 6) : 6;
+
+  if (versionAfter6 < 7) {
+    sqlite.exec("BEGIN IMMEDIATE TRANSACTION;");
+    try {
+      const missionCols = new Set(
+        (sqlite.prepare("PRAGMA table_info(missions);").all() as Array<{ name: string }>).map((c) => c.name)
+      );
+      if (!missionCols.has("execution_lease_owner")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN execution_lease_owner TEXT DEFAULT NULL;");
+      }
+      if (!missionCols.has("execution_lease_token")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN execution_lease_token INTEGER NOT NULL DEFAULT 0;");
+      }
+      if (!missionCols.has("execution_lease_expires_at")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN execution_lease_expires_at TEXT DEFAULT NULL;");
+      }
+      if (!missionCols.has("execution_heartbeat_at")) {
+        sqlite.exec("ALTER TABLE missions ADD COLUMN execution_heartbeat_at TEXT DEFAULT NULL;");
+      }
+
+      sqlite.exec(`
+        CREATE INDEX IF NOT EXISTS idx_missions_lease
+        ON missions(execution_lease_owner, execution_lease_expires_at);
+      `);
+
+      sqlite.exec("PRAGMA user_version = 7;");
+      sqlite.exec("COMMIT;");
+    } catch (err) {
+      sqlite.exec("ROLLBACK;");
+      throw new Error(`Migration 7 failed and rolled back cleanly: ${(err as Error).message}`);
+    }
+  }
 }
 
 export function initDatabase(dbPath?: string): DatabaseContext {

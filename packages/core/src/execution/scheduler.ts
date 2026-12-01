@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import type {
   Mission,
@@ -9,6 +10,7 @@ import type {
   TaskStatus,
   MissionStatus,
   AgentRole,
+  ExecutionLease,
 } from "@chief/types";
 import { missions, tasks, approvals, auditLogs } from "../db/schema.js";
 import {
@@ -21,10 +23,22 @@ import { computePlanHash, PlanValidationError } from "./plan-hash.js";
 import { SecurityBoundaryError, type WorkspaceRegistry } from "../security/jail.js";
 import type { AuditLogger } from "../security/audit.js";
 
+export const LEASE_TTL_MS = 30000; // 30 seconds
+export const HEARTBEAT_INTERVAL_MS = 10000; // 10 seconds
+
+export { ExecutionLease };
+
 export class ConflictError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "ConflictError";
+  }
+}
+
+export class LeaseIntegrityError extends ConflictError {
+  constructor(message: string) {
+    super(message);
+    this.name = "LeaseIntegrityError";
   }
 }
 
@@ -62,7 +76,429 @@ export class SequentialDagScheduler {
   ) {}
 
   public isExecuting(missionId: string): boolean {
-    return this.activeExecutions.has(missionId);
+    if (this.activeExecutions.has(missionId)) {
+      return true;
+    }
+    const nowMs = Date.now();
+    const row = this.missionManager["dbCtx"].sqlite
+      .prepare(`
+        SELECT status, cancelled_at, execution_lease_owner, execution_lease_expires_at
+        FROM missions
+        WHERE id = ?
+      `)
+      .get(missionId) as any;
+
+    if (!row || row.cancelled_at) {
+      return false;
+    }
+    if (
+      row.status !== "PLANNING" &&
+      row.status !== "WAITING_APPROVAL" &&
+      row.status !== "EXECUTING"
+    ) {
+      return false;
+    }
+    const hasOwner =
+      typeof row.execution_lease_owner === "string" &&
+      row.execution_lease_owner.trim().length > 0;
+    const parsedExpiry =
+      typeof row.execution_lease_expires_at === "string" &&
+      row.execution_lease_expires_at.trim().length > 0
+        ? Date.parse(row.execution_lease_expires_at)
+        : NaN;
+
+    return hasOwner && Number.isFinite(parsedExpiry) && parsedExpiry > nowMs;
+  }
+
+  /**
+   * Atomically acquires persistent execution lease in SQLite with monotonic fencing token,
+   * validates lease integrity (failing closed on corrupt/inconsistent fields),
+   * revalidates and binds the approved plan hash & approval metadata at the atomic execution boundary,
+   * and transitions mission status to 'EXECUTING' within one atomic transaction.
+   */
+  public acquireExecutionLease(
+    missionId: string,
+    workerId: string,
+    expectedPlanHash?: string,
+    expectedApprovalBinding?: {
+      approvedAt: string;
+      approvalAuditId: string;
+      executionScope: ExecutionScope;
+      workspaceRoot: string;
+    }
+  ): ExecutionLease {
+    if (!workerId || typeof workerId !== "string" || !workerId.trim()) {
+      throw new Error("Invalid workerId for execution lease acquisition.");
+    }
+
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + LEASE_TTL_MS).toISOString();
+
+    const dbCtx = this.missionManager["dbCtx"];
+
+    dbCtx.sqlite.exec("BEGIN IMMEDIATE TRANSACTION;");
+    try {
+      // 1. Fetch current mission state inside transaction
+      const row = dbCtx.sqlite
+        .prepare(
+          `SELECT id, title, objective, summary, status, cancelled_at, plan_hash, approved_at,
+                  approved_by, execution_scope, approval_audit_id, workspace_root,
+                  execution_lease_owner, execution_lease_token, execution_lease_expires_at
+           FROM missions WHERE id = ?`
+        )
+        .get(missionId) as any;
+
+      if (!row) {
+        throw new EntityNotFoundError("Mission", missionId);
+      }
+
+      // 2. Cancellation check
+      if (row.cancelled_at) {
+        throw new InvalidStateTransitionError(
+          "mission",
+          missionId,
+          row.status,
+          "Cannot acquire execution lease on a cancelled mission."
+        );
+      }
+
+      // 3. State guard: must be in permitted execution status
+      if (
+        row.status !== "PLANNING" &&
+        row.status !== "WAITING_APPROVAL" &&
+        row.status !== "EXECUTING"
+      ) {
+        throw new InvalidStateTransitionError(
+          "mission",
+          missionId,
+          row.status,
+          `Cannot execute mission in '${row.status}' status. Only approved missions in 'PLANNING', 'WAITING_APPROVAL', or 'EXECUTING' can be executed.`
+        );
+      }
+
+      // 4. Strict Lease State Classification & Integrity Validation
+      // Rule 1: No owner and no expiry -> available for acquisition
+      // Rule 2: Owner and valid future expiry -> active, reject acquisition
+      // Rule 3: Owner and expired expiry -> eligible for takeover with a new fencing token
+      // Rule 4: Owner present but expiry missing/invalid, or other inconsistent combinations -> fail closed with recoverable LeaseIntegrityError
+      const rawOwner = row.execution_lease_owner;
+      const rawExpiry = row.execution_lease_expires_at;
+      const ownerEmpty = rawOwner === null || rawOwner === undefined || rawOwner === "";
+      const ownerValid = typeof rawOwner === "string" && rawOwner.trim().length > 0;
+      const expiryEmpty = rawExpiry === null || rawExpiry === undefined || rawExpiry === "";
+      const parsedExpiry =
+        typeof rawExpiry === "string" && rawExpiry.trim().length > 0 ? Date.parse(rawExpiry) : NaN;
+      const expiryValid =
+        typeof rawExpiry === "string" &&
+        rawExpiry.trim().length > 0 &&
+        Number.isFinite(parsedExpiry);
+      const rawToken = row.execution_lease_token ?? 0;
+      const tokenValid = Number.isInteger(Number(rawToken)) && Number(rawToken) >= 0;
+
+      if (!tokenValid) {
+        throw new LeaseIntegrityError(
+          `Lease integrity violation: Mission '${missionId}' has invalid lease token '${row.execution_lease_token}'. Fail closed.`
+        );
+      }
+
+      let isExpiredTakeover = false;
+      if (ownerEmpty && expiryEmpty) {
+        // Case 1: Clean available state
+        isExpiredTakeover = false;
+      } else if (ownerValid && expiryValid) {
+        if (parsedExpiry > nowMs) {
+          // Case 2: Active unexpired lease -> reject acquisition
+          throw new ConflictError(
+            `Mission '${missionId}' is currently executing under active lease by worker '${row.execution_lease_owner}'.`
+          );
+        }
+        // Case 3: Expired lease -> eligible for takeover with incremented token
+        isExpiredTakeover = true;
+      } else {
+        // Case 4: Inconsistent lease state (e.g. owner without expiry, expiry without owner, invalid date, whitespace owner) -> fail closed
+        throw new LeaseIntegrityError(
+          `Lease integrity violation: Mission '${missionId}' has inconsistent lease fields (owner: '${row.execution_lease_owner}', expiresAt: '${row.execution_lease_expires_at}'). Fail closed.`
+        );
+      }
+
+      // 5. Revalidate the approved plan and approval binding at the atomic execution boundary
+      if (!row.approved_at || !row.plan_hash) {
+        throw new SecurityBoundaryError(
+          `Mission '${missionId}' has not been approved for execution. Explicit human plan approval is required.`
+        );
+      }
+
+      if (expectedPlanHash !== undefined) {
+        if (!expectedPlanHash || row.plan_hash !== expectedPlanHash) {
+          throw new SecurityBoundaryError(
+            `Plan hash mismatch at atomic execution boundary: Expected approved plan hash '${expectedPlanHash}', but persisted mission plan hash is '${row.plan_hash}'. Approval invalidated.`
+          );
+        }
+      }
+
+      if (expectedApprovalBinding) {
+        if (
+          row.approved_at !== expectedApprovalBinding.approvedAt ||
+          row.approval_audit_id !== expectedApprovalBinding.approvalAuditId ||
+          row.execution_scope !== expectedApprovalBinding.executionScope ||
+          row.workspace_root !== expectedApprovalBinding.workspaceRoot
+        ) {
+          throw new SecurityBoundaryError(
+            `Approval binding mismatch at atomic execution boundary for mission '${missionId}'. Mission approval metadata changed after preflight.`
+          );
+        }
+      }
+
+      // Re-read task definitions directly inside this transaction to confirm no tasks were modified since preflight/approval
+      const taskRows = dbCtx.sqlite
+        .prepare(
+          `SELECT id, sequence_order, agent_role, title, description, dependencies, expected_output
+           FROM tasks WHERE mission_id = ? ORDER BY sequence_order ASC, id ASC;`
+        )
+        .all(missionId) as any[];
+
+      if (!taskRows || taskRows.length === 0) {
+        throw new SecurityBoundaryError(
+          `Cannot execute mission '${missionId}' with 0 tasks.`
+        );
+      }
+
+      const currentMissionPayload = {
+        id: row.id,
+        title: row.title,
+        objective: row.objective,
+        summary: row.summary,
+        status: row.status,
+        tasks: taskRows.map((t) => ({
+          id: t.id,
+          sequenceOrder: Number(t.sequence_order),
+          agentRole: t.agent_role as AgentRole,
+          title: t.title,
+          description: t.description,
+          dependencies: t.dependencies ? JSON.parse(t.dependencies) : [],
+          expectedOutput: t.expected_output,
+        })),
+      } as Mission;
+
+      const boundPlanHash = expectedPlanHash ?? row.plan_hash;
+      const currentComputedHash = computePlanHash(currentMissionPayload);
+      if (currentComputedHash !== boundPlanHash) {
+        throw new SecurityBoundaryError(
+          `Plan hash mismatch at atomic execution boundary: Persisted tasks have been modified since preflight (current: '${currentComputedHash}', approved: '${boundPlanHash}'). Entry into execution aborted.`
+        );
+      }
+
+      // 6. Atomic conditional update to acquire lease, transition to EXECUTING, increment token, and bind exact validated plan_hash
+      const result = dbCtx.sqlite
+        .prepare(`
+          UPDATE missions
+          SET
+            status = 'EXECUTING',
+            execution_lease_owner = ?,
+            execution_lease_token = COALESCE(execution_lease_token, 0) + 1,
+            execution_lease_expires_at = ?,
+            execution_heartbeat_at = ?
+          WHERE id = ?
+            AND cancelled_at IS NULL
+            AND approved_at IS NOT NULL
+            AND plan_hash = ?
+            AND status IN ('PLANNING', 'WAITING_APPROVAL', 'EXECUTING')
+            AND (
+              (
+                ? = 0
+                AND (execution_lease_owner IS NULL OR execution_lease_owner = '')
+                AND (execution_lease_expires_at IS NULL OR execution_lease_expires_at = '')
+              )
+              OR
+              (
+                ? = 1
+                AND execution_lease_owner = ?
+                AND execution_lease_expires_at = ?
+              )
+            );
+        `)
+        .run(
+          workerId,
+          expiresAt,
+          now,
+          missionId,
+          boundPlanHash,
+          isExpiredTakeover ? 1 : 0,
+          isExpiredTakeover ? 1 : 0,
+          isExpiredTakeover ? rawOwner : null,
+          isExpiredTakeover ? rawExpiry : null
+        );
+
+      if (result.changes !== 1) {
+        throw new ConflictError(
+          `Failed to acquire execution lease for mission '${missionId}' due to concurrent state change.`
+        );
+      }
+
+      // 7. Read back updated fencing token and expiry
+      const updated = dbCtx.sqlite
+        .prepare(
+          "SELECT execution_lease_token, execution_lease_expires_at, status FROM missions WHERE id = ? AND execution_lease_owner = ?"
+        )
+        .get(missionId, workerId) as any;
+
+      if (!updated) {
+        throw new ConflictError(`Failed to verify acquired lease for mission '${missionId}'.`);
+      }
+
+      dbCtx.sqlite.exec("COMMIT;");
+
+      const transitionedFrom = row.status as MissionStatus;
+      if (transitionedFrom !== "EXECUTING") {
+        this.missionManager["emitEvent"]({
+          type: "mission_status",
+          missionId,
+          status: "EXECUTING",
+          timestamp: now,
+        });
+      }
+
+      return {
+        workerId,
+        fencingToken: Number(updated.execution_lease_token),
+        expiresAt: updated.execution_lease_expires_at,
+        transitionedFrom,
+      };
+    } catch (err) {
+      try {
+        dbCtx.sqlite.exec("ROLLBACK;");
+      } catch {
+        // Rollback may fail if transaction already rolled back or closed
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Renews an active execution lease if the caller matches the current owner and fencing token,
+   * and the lease has not expired yet (validated both in TypeScript and SQLite transaction).
+   */
+  public renewExecutionLease(missionId: string, workerId: string, fencingToken: number): boolean {
+    if (!workerId || typeof workerId !== "string" || !workerId.trim()) {
+      return false;
+    }
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const newExpiresAt = new Date(nowMs + LEASE_TTL_MS).toISOString();
+
+    const dbCtx = this.missionManager["dbCtx"];
+    dbCtx.sqlite.exec("BEGIN IMMEDIATE TRANSACTION;");
+    try {
+      const row = dbCtx.sqlite
+        .prepare(
+          `SELECT status, cancelled_at, execution_lease_owner, execution_lease_token, execution_lease_expires_at
+           FROM missions WHERE id = ?`
+        )
+        .get(missionId) as any;
+
+      if (
+        !row ||
+        row.cancelled_at ||
+        (row.status !== "PLANNING" && row.status !== "WAITING_APPROVAL" && row.status !== "EXECUTING") ||
+        row.execution_lease_owner !== workerId ||
+        Number(row.execution_lease_token) !== fencingToken ||
+        typeof row.execution_lease_expires_at !== "string" ||
+        !row.execution_lease_expires_at.trim()
+      ) {
+        dbCtx.sqlite.exec("ROLLBACK;");
+        return false;
+      }
+
+      const parsedExpiry = Date.parse(row.execution_lease_expires_at);
+      if (!Number.isFinite(parsedExpiry) || parsedExpiry <= nowMs) {
+        dbCtx.sqlite.exec("ROLLBACK;");
+        return false;
+      }
+
+      const result = dbCtx.sqlite
+        .prepare(`
+          UPDATE missions
+          SET
+            execution_lease_expires_at = ?,
+            execution_heartbeat_at = ?
+          WHERE id = ?
+            AND execution_lease_owner = ?
+            AND execution_lease_token = ?
+            AND execution_lease_expires_at = ?
+            AND cancelled_at IS NULL
+            AND status IN ('PLANNING', 'WAITING_APPROVAL', 'EXECUTING');
+        `)
+        .run(newExpiresAt, now, missionId, workerId, fencingToken, row.execution_lease_expires_at);
+
+      dbCtx.sqlite.exec("COMMIT;");
+      return result.changes === 1;
+    } catch {
+      try {
+        dbCtx.sqlite.exec("ROLLBACK;");
+      } catch {
+        // ignore rollback failure
+      }
+      return false;
+    }
+  }
+
+  /**
+   * Releases an execution lease if the caller matches the current owner and fencing token.
+   * Stale workers with an older fencing token cannot release a newer worker's lease.
+   */
+  public releaseExecutionLease(missionId: string, workerId: string, fencingToken: number): boolean {
+    const now = new Date().toISOString();
+
+    const dbCtx = this.missionManager["dbCtx"];
+    const result = dbCtx.sqlite
+      .prepare(`
+        UPDATE missions
+        SET
+          execution_lease_owner = NULL,
+          execution_lease_expires_at = NULL,
+          execution_heartbeat_at = ?
+        WHERE id = ?
+          AND execution_lease_owner = ?
+          AND execution_lease_token = ?;
+      `)
+      .run(now, missionId, workerId, fencingToken);
+
+    return result.changes === 1;
+  }
+
+  /**
+   * Verifies that the worker still holds a valid, unexpired execution lease matching its fencing token.
+   */
+  public verifyExecutionLease(missionId: string, workerId: string, fencingToken: number): boolean {
+    if (!workerId || typeof workerId !== "string" || !workerId.trim()) {
+      return false;
+    }
+    const nowMs = Date.now();
+
+    const dbCtx = this.missionManager["dbCtx"];
+    const row = dbCtx.sqlite
+      .prepare(`
+        SELECT status, cancelled_at, execution_lease_owner, execution_lease_token, execution_lease_expires_at
+        FROM missions
+        WHERE id = ?
+      `)
+      .get(missionId) as any;
+
+    if (
+      !row ||
+      row.cancelled_at ||
+      (row.status !== "PLANNING" && row.status !== "WAITING_APPROVAL" && row.status !== "EXECUTING") ||
+      row.execution_lease_owner !== workerId ||
+      Number(row.execution_lease_token) !== fencingToken ||
+      typeof row.execution_lease_expires_at !== "string" ||
+      !row.execution_lease_expires_at.trim()
+    ) {
+      return false;
+    }
+
+    const parsedExpiry = Date.parse(row.execution_lease_expires_at);
+    return Number.isFinite(parsedExpiry) && parsedExpiry > nowMs;
   }
 
   /**
@@ -143,7 +579,7 @@ export class SequentialDagScheduler {
       }
     }
 
-    // Atomically transition mission to FAILED with cancelledAt
+    // Atomically transition mission to FAILED with cancelledAt and clear lease
     await this.missionManager["dbCtx"].db
       .update(missions)
       .set({
@@ -151,6 +587,8 @@ export class SequentialDagScheduler {
         cancelledAt: now,
         failureReason: "Mission cancelled by operator.",
         completedAt: now,
+        executionLeaseOwner: null,
+        executionLeaseExpiresAt: null,
       })
       .where(eq(missions.id, missionId));
 
@@ -267,154 +705,14 @@ export class SequentialDagScheduler {
   public async executeMission(options: ExecuteMissionOptions): Promise<Mission> {
     const { missionId } = options;
 
-    const mission = await this.missionManager.getMission(missionId);
-    if (!mission) {
-      throw new EntityNotFoundError("Mission", missionId);
-    }
-
-    // 1. Approval Gate
-    if (
-      !mission.approvedAt ||
-      !mission.planHash ||
-      !mission.executionScope ||
-      !mission.approvalAuditId
-    ) {
-      throw new SecurityBoundaryError(
-        `Mission '${missionId}' has not been approved for execution. Explicit human plan approval is required.`
-      );
-    }
-
-    // 2. State Guard
-    if (
-      mission.status !== "PLANNING" &&
-      mission.status !== "WAITING_APPROVAL" &&
-      mission.status !== "EXECUTING"
-    ) {
-      throw new InvalidStateTransitionError(
-        "mission",
-        missionId,
-        mission.status,
-        "Only approved missions in 'PLANNING', 'WAITING_APPROVAL', or 'EXECUTING' status can be executed."
-      );
-    }
-
-    // 3. Concurrency Guard
+    // 1. Synchronous In-Process Reservation (closes TOCTOU race window before first await)
     if (this.activeExecutions.has(missionId)) {
       throw new ConflictError(
         `Mission '${missionId}' is already executing. Concurrent duplicate execution is prohibited.`
       );
     }
-
-    // 4. Dual-Check Audit Record Verification (Proposal Section 4.2)
-    const auditRecord = this.missionManager["dbCtx"].sqlite
-      .prepare(`
-        SELECT id, output_summary, workspace_root, target_path_or_command, started_at 
-        FROM audit_logs 
-        WHERE id = ? AND mission_id = ? AND operation = 'mission_plan_approval' AND status = 'SUCCESS'
-        LIMIT 1;
-      `)
-      .get(mission.approvalAuditId, mission.id) as any;
-
-    if (!auditRecord) {
-      throw new SecurityBoundaryError(
-        `Audit evidence missing: Approval audit record '${mission.approvalAuditId}' not found for mission '${missionId}'.`
-      );
-    }
-
-    if (auditRecord.target_path_or_command !== mission.planHash) {
-      throw new SecurityBoundaryError(
-        `Audit evidence mismatch: Audit plan hash '${auditRecord.target_path_or_command}' does not match mission plan hash '${mission.planHash}'.`
-      );
-    }
-
-    if (auditRecord.workspace_root !== mission.workspaceRoot) {
-      throw new SecurityBoundaryError(
-        `Audit evidence mismatch: Audit workspaceRoot '${auditRecord.workspace_root}' does not match mission workspaceRoot '${mission.workspaceRoot}'.`
-      );
-    }
-
-    if (auditRecord.started_at !== mission.approvedAt) {
-      throw new SecurityBoundaryError(
-        `Audit evidence mismatch: Audit approval timestamp '${auditRecord.started_at}' does not match mission approvedAt '${mission.approvedAt}'.`
-      );
-    }
-
-    try {
-      const summary = JSON.parse(auditRecord.output_summary);
-      if (summary.approvedBy !== mission.approvedBy) {
-        throw new SecurityBoundaryError(
-          `Audit evidence mismatch: Audit approvedBy '${summary.approvedBy}' does not match mission approvedBy '${mission.approvedBy}'.`
-        );
-      }
-      if (summary.executionScope !== mission.executionScope) {
-        throw new SecurityBoundaryError(
-          `Audit evidence mismatch: Audit executionScope '${summary.executionScope}' does not match mission executionScope '${mission.executionScope}'.`
-        );
-      }
-    } catch (err: any) {
-      if (err instanceof SecurityBoundaryError) throw err;
-      throw new SecurityBoundaryError(
-        `Audit evidence corrupted: Failed to parse approval audit summary: ${err.message}`
-      );
-    }
-
-    // 5. Canonical Plan Hash Immediate Recomputation & Verification
-    const currentPlanHash = computePlanHash(mission);
-    if (currentPlanHash !== mission.planHash) {
-      throw new SecurityBoundaryError(
-        `Plan hash mismatch: Persisted plan has been modified since approval (current: '${currentPlanHash}', approved: '${mission.planHash}'). Plan approval invalidated; a new human approval is required.`
-      );
-    }
-
-    // 6. Workspace Validation & Substitution Check
-    if (!mission.workspaceRoot) {
-      throw new SecurityBoundaryError(
-        `Approved mission '${missionId}' has no workspaceRoot configured.`
-      );
-    }
-    const approvedCanonicalWorkspace = fs.realpathSync(mission.workspaceRoot);
-
-    if (options.workspaceRoot) {
-      const clientCanonicalWorkspace = fs.existsSync(options.workspaceRoot)
-        ? fs.realpathSync(options.workspaceRoot)
-        : path.resolve(options.workspaceRoot);
-
-      if (clientCanonicalWorkspace !== approvedCanonicalWorkspace) {
-        throw new SecurityBoundaryError(
-          `Security violation: Workspace substitution detected. Client requested workspace '${options.workspaceRoot}' (${clientCanonicalWorkspace}) does not match approved workspace '${mission.workspaceRoot}' (${approvedCanonicalWorkspace}).`
-        );
-      }
-    }
-
-    if (!this.workspaceRegistry.isApproved(approvedCanonicalWorkspace)) {
-      throw new SecurityBoundaryError(
-        `Security violation: Workspace '${approvedCanonicalWorkspace}' is not approved in WorkspaceRegistry.`
-      );
-    }
-
-    if (!this.workspaceRegistry.isVerificationTrusted(approvedCanonicalWorkspace)) {
-      throw new SecurityBoundaryError(
-        `Security violation: Workspace '${approvedCanonicalWorkspace}' is not trusted for verification execution in WorkspaceRegistry.`
-      );
-    }
-
-    // 7. Task Count Limits
-    if (!mission.tasks || mission.tasks.length === 0) {
-      throw new SecurityBoundaryError(
-        `Cannot execute mission '${missionId}' with 0 tasks.`
-      );
-    }
-    if (mission.tasks.length > 20) {
-      throw new SecurityBoundaryError(
-        `Mission task count (${mission.tasks.length}) exceeds maximum allowable limit of 20 tasks.`
-      );
-    }
-
-    // 8. DAG Topological Sort & Validation
-    const orderedTasks = this.buildTopologicalOrder(mission.tasks);
-
-    // 9. Acquire Concurrency Lock & Setup Cancellation
     this.activeExecutions.add(missionId);
+
     const controller = new AbortController();
     this.abortControllers.set(missionId, controller);
 
@@ -423,11 +721,188 @@ export class SequentialDagScheduler {
       mergedSignal.addEventListener("abort", () => controller.abort(), { once: true });
     }
 
-    try {
-      // Transition mission to EXECUTING if currently in PLANNING
-      if (mission.status === "PLANNING") {
-        await this.missionManager.transitionMissionStatus(missionId, "EXECUTING");
+    let lease: ExecutionLease | undefined;
+    let heartbeatTimer: NodeJS.Timeout | undefined;
 
+    try {
+      const mission = await this.missionManager.getMission(missionId);
+      if (!mission) {
+        throw new EntityNotFoundError("Mission", missionId);
+      }
+
+      // 1. Approval Gate
+      if (
+        !mission.approvedAt ||
+        !mission.planHash ||
+        !mission.executionScope ||
+        !mission.approvalAuditId
+      ) {
+        throw new SecurityBoundaryError(
+          `Mission '${missionId}' has not been approved for execution. Explicit human plan approval is required.`
+        );
+      }
+
+      // 2. State Guard
+      if (
+        mission.status !== "PLANNING" &&
+        mission.status !== "WAITING_APPROVAL" &&
+        mission.status !== "EXECUTING"
+      ) {
+        throw new InvalidStateTransitionError(
+          "mission",
+          missionId,
+          mission.status,
+          "Only approved missions in 'PLANNING', 'WAITING_APPROVAL', or 'EXECUTING' status can be executed."
+        );
+      }
+
+      // 3. Dual-Check Audit Record Verification (Proposal Section 4.2)
+      const auditRecord = this.missionManager["dbCtx"].sqlite
+        .prepare(`
+          SELECT id, output_summary, workspace_root, target_path_or_command, started_at
+          FROM audit_logs
+          WHERE id = ? AND mission_id = ? AND operation = 'mission_plan_approval' AND status = 'SUCCESS'
+          LIMIT 1;
+        `)
+        .get(mission.approvalAuditId, mission.id) as any;
+
+      if (!auditRecord) {
+        throw new SecurityBoundaryError(
+          `Audit evidence missing: Approval audit record '${mission.approvalAuditId}' not found for mission '${missionId}'.`
+        );
+      }
+
+      if (auditRecord.target_path_or_command !== mission.planHash) {
+        throw new SecurityBoundaryError(
+          `Audit evidence mismatch: Audit plan hash '${auditRecord.target_path_or_command}' does not match mission plan hash '${mission.planHash}'.`
+        );
+      }
+
+      if (auditRecord.workspace_root !== mission.workspaceRoot) {
+        throw new SecurityBoundaryError(
+          `Audit evidence mismatch: Audit workspaceRoot '${auditRecord.workspace_root}' does not match mission workspaceRoot '${mission.workspaceRoot}'.`
+        );
+      }
+
+      if (auditRecord.started_at !== mission.approvedAt) {
+        throw new SecurityBoundaryError(
+          `Audit evidence mismatch: Audit approval timestamp '${auditRecord.started_at}' does not match mission approvedAt '${mission.approvedAt}'.`
+        );
+      }
+
+      try {
+        const summary = JSON.parse(auditRecord.output_summary);
+        if (summary.approvedBy !== mission.approvedBy) {
+          throw new SecurityBoundaryError(
+            `Audit evidence mismatch: Audit approvedBy '${summary.approvedBy}' does not match mission approvedBy '${mission.approvedBy}'.`
+          );
+        }
+        if (summary.executionScope !== mission.executionScope) {
+          throw new SecurityBoundaryError(
+            `Audit evidence mismatch: Audit executionScope '${summary.executionScope}' does not match mission executionScope '${mission.executionScope}'.`
+          );
+        }
+      } catch (err: any) {
+        if (err instanceof SecurityBoundaryError) throw err;
+        throw new SecurityBoundaryError(
+          `Audit evidence corrupted: Failed to parse approval audit summary: ${err.message}`
+        );
+      }
+
+      // 4. Canonical Plan Hash Immediate Recomputation & Verification
+      const currentPlanHash = computePlanHash(mission);
+      if (currentPlanHash !== mission.planHash) {
+        throw new SecurityBoundaryError(
+          `Plan hash mismatch: Persisted plan has been modified since approval (current: '${currentPlanHash}', approved: '${mission.planHash}'). Plan approval invalidated; a new human approval is required.`
+        );
+      }
+
+      // 5. Workspace Validation & Substitution Check
+      if (!mission.workspaceRoot) {
+        throw new SecurityBoundaryError(
+          `Approved mission '${missionId}' has no workspaceRoot configured.`
+        );
+      }
+      const approvedCanonicalWorkspace = fs.realpathSync(mission.workspaceRoot);
+
+      if (options.workspaceRoot) {
+        const clientCanonicalWorkspace = fs.existsSync(options.workspaceRoot)
+          ? fs.realpathSync(options.workspaceRoot)
+          : path.resolve(options.workspaceRoot);
+
+        if (clientCanonicalWorkspace !== approvedCanonicalWorkspace) {
+          throw new SecurityBoundaryError(
+            `Security violation: Workspace substitution detected. Client requested workspace '${options.workspaceRoot}' (${clientCanonicalWorkspace}) does not match approved workspace '${mission.workspaceRoot}' (${approvedCanonicalWorkspace}).`
+          );
+        }
+      }
+
+      if (!this.workspaceRegistry.isApproved(approvedCanonicalWorkspace)) {
+        throw new SecurityBoundaryError(
+          `Security violation: Workspace '${approvedCanonicalWorkspace}' is not approved in WorkspaceRegistry.`
+        );
+      }
+
+      if (!this.workspaceRegistry.isVerificationTrusted(approvedCanonicalWorkspace)) {
+        throw new SecurityBoundaryError(
+          `Security violation: Workspace '${approvedCanonicalWorkspace}' is not trusted for verification execution in WorkspaceRegistry.`
+        );
+      }
+
+      // 6. Task Count Limits
+      if (!mission.tasks || mission.tasks.length === 0) {
+        throw new SecurityBoundaryError(
+          `Cannot execute mission '${missionId}' with 0 tasks.`
+        );
+      }
+      if (mission.tasks.length > 20) {
+        throw new SecurityBoundaryError(
+          `Mission task count (${mission.tasks.length}) exceeds maximum allowable limit of 20 tasks.`
+        );
+      }
+
+      // 7. DAG Topological Sort & Validation
+      const orderedTasks = this.buildTopologicalOrder(mission.tasks);
+
+      // 8. Atomic Persistent Execution Lease Acquisition & Plan Revalidation in SQLite
+      const workerId = `worker_${process.pid}_${randomUUID()}`;
+      lease = this.acquireExecutionLease(missionId, workerId, mission.planHash, {
+        approvedAt: mission.approvedAt,
+        approvalAuditId: mission.approvalAuditId,
+        executionScope: mission.executionScope,
+        workspaceRoot: mission.workspaceRoot,
+      });
+
+      // 9. Start Background Heartbeat
+      heartbeatTimer = setInterval(() => {
+        try {
+          if (!lease) return;
+          const renewed = this.renewExecutionLease(missionId, lease.workerId, lease.fencingToken);
+          if (!renewed) {
+            controller.abort();
+            if (heartbeatTimer) clearInterval(heartbeatTimer);
+          }
+        } catch {
+          controller.abort();
+          if (heartbeatTimer) clearInterval(heartbeatTimer);
+        }
+      }, HEARTBEAT_INTERVAL_MS);
+      if (typeof heartbeatTimer?.unref === "function") {
+        heartbeatTimer.unref();
+      }
+
+      const assertFenced = (actionDesc: string) => {
+        if (!lease || !this.verifyExecutionLease(missionId, lease.workerId, lease.fencingToken)) {
+          controller.abort();
+          throw new ConflictError(
+            `Execution lease lost or expired for mission '${missionId}' (worker: '${lease?.workerId}', token: ${lease?.fencingToken}). Stale worker prevented from ${actionDesc}.`
+          );
+        }
+      };
+
+      // If transitioned from PLANNING, log mission_execution_start audit record
+      // (Atomic state transition to EXECUTING was already committed during lease acquisition)
+      if (lease.transitionedFrom === "PLANNING") {
         await this.auditLogger.log({
           missionId,
           taskId: "mission_root",
@@ -442,6 +917,8 @@ export class SequentialDagScheduler {
             executionScope: mission.executionScope,
             taskCount: mission.tasks.length,
             operatorSubject: options.operatorSubject,
+            workerId: lease.workerId,
+            fencingToken: lease.fencingToken,
           }),
           startedAt: new Date().toISOString(),
           completedAt: new Date().toISOString(),
@@ -449,11 +926,13 @@ export class SequentialDagScheduler {
         });
       }
 
-      // 10. Sequential Execution Loop
+      // 10. Sequential Execution Loop with Fencing Enforcement
       for (const task of orderedTasks) {
         if (controller.signal.aborted) {
           break;
         }
+
+        assertFenced("dispatching next task");
 
         // Fetch fresh task state
         const currentMission = await this.missionManager.getMission(missionId);
@@ -467,6 +946,8 @@ export class SequentialDagScheduler {
         // Verify dependencies
         const depCheck = this.checkDependencies(currentTask, currentMission.tasks);
         if (depCheck.hasFailedDependency) {
+          assertFenced("committing dependency failure");
+
           // Blocked by failed prerequisite
           const failMsg = `Blocked: Prerequisite dependency '${depCheck.failedDepId}' failed.`;
           await this.missionManager["dbCtx"].db
@@ -537,6 +1018,8 @@ export class SequentialDagScheduler {
           }
 
           if (approvalRecord.status === "REJECTED") {
+            assertFenced("committing rejection failure");
+
             // Operator rejected the action
             const rejectMsg = `Human rejected approval request '${currentTask.currentApprovalId}'.`;
             await this.missionManager["dbCtx"].db
@@ -564,6 +1047,8 @@ export class SequentialDagScheduler {
           }
 
           if (approvalRecord.status === "APPROVED") {
+            assertFenced("resuming approved task");
+
             // Resume the exact persisted action without regenerating parameters
             const toolName = (currentTask.currentTool ??
               (approvalRecord.actionType === "file_write"
@@ -598,6 +1083,8 @@ export class SequentialDagScheduler {
                 return (await this.missionManager.getMission(missionId))!;
               }
 
+              assertFenced("committing approved task completion");
+
               if (res.status === "COMPLETED") {
                 await this.missionManager.transitionTaskStatus(
                   currentTask.id,
@@ -628,6 +1115,8 @@ export class SequentialDagScheduler {
               if (controller.signal.aborted) {
                 return (await this.missionManager.getMission(missionId))!;
               }
+              assertFenced("committing tool failure");
+
               await this.missionManager.transitionTaskStatus(
                 currentTask.id,
                 "FAILED",
@@ -647,6 +1136,8 @@ export class SequentialDagScheduler {
 
         // Handle PENDING Task Execution
         if (currentTask.status === "PENDING") {
+          assertFenced("starting pending task");
+
           // Transition task to IN_PROGRESS
           await this.missionManager.transitionTaskStatus(
             currentTask.id,
@@ -681,6 +1172,8 @@ export class SequentialDagScheduler {
             }
 
             if (res.status === "WAITING_APPROVAL") {
+              assertFenced("setting WAITING_APPROVAL status");
+
               // Persist approval linkage on task
               await this.missionManager["dbCtx"].db
                 .update(tasks)
@@ -698,6 +1191,8 @@ export class SequentialDagScheduler {
               // Halt execution until approved
               return (await this.missionManager.getMission(missionId))!;
             } else if (res.status === "COMPLETED") {
+              assertFenced("committing task completion");
+
               await this.missionManager.transitionTaskStatus(
                 currentTask.id,
                 "VERIFYING"
@@ -710,6 +1205,8 @@ export class SequentialDagScheduler {
                   : JSON.stringify(res.output)
               );
             } else if (res.status === "BLOCKED") {
+              assertFenced("committing task blocked status");
+
               await this.missionManager.transitionTaskStatus(
                 currentTask.id,
                 "FAILED",
@@ -727,6 +1224,8 @@ export class SequentialDagScheduler {
             if (controller.signal.aborted) {
               return (await this.missionManager.getMission(missionId))!;
             }
+            assertFenced("committing task execution error");
+
             await this.missionManager.transitionTaskStatus(
               currentTask.id,
               "FAILED",
@@ -751,6 +1250,8 @@ export class SequentialDagScheduler {
       if (finalMission && finalMission.status === "EXECUTING" && !finalMission.cancelledAt) {
         const unfinished = finalMission.tasks.filter((t) => t.status !== "DONE");
         if (unfinished.length === 0) {
+          assertFenced("completing mission");
+
           await this.missionManager.transitionMissionStatus(missionId, "COMPLETED");
 
           await this.auditLogger.log({
@@ -766,6 +1267,8 @@ export class SequentialDagScheduler {
             outputSummary: JSON.stringify({
               taskCount: finalMission.tasks.length,
               completedAt: new Date().toISOString(),
+              workerId: lease.workerId,
+              fencingToken: lease.fencingToken,
             }),
             startedAt: new Date().toISOString(),
             completedAt: new Date().toISOString(),
@@ -776,6 +1279,12 @@ export class SequentialDagScheduler {
 
       return (await this.missionManager.getMission(missionId))!;
     } finally {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+      }
+      if (lease) {
+        this.releaseExecutionLease(missionId, lease.workerId, lease.fencingToken);
+      }
       this.activeExecutions.delete(missionId);
       this.abortControllers.delete(missionId);
     }

@@ -56,6 +56,10 @@ export interface Mission {
   approvedBy?: string | null;
   executionScope?: ExecutionScope | null;
   approvalAuditId?: string | null;
+  executionLeaseOwner?: string | null;
+  executionLeaseToken?: number;
+  executionLeaseExpiresAt?: string | null;
+  executionHeartbeatAt?: string | null;
   createdAt: string;
   completedAt?: string;
 }
@@ -120,5 +124,12 @@ export interface TaskRetryRequest {
   confirmed: boolean;
   acknowledgedTaskId?: string;
   acknowledgedUncertainSideEffects?: boolean;
+}
+
+export interface ExecutionLease {
+  workerId: string;
+  fencingToken: number;
+  expiresAt: string;
+  transitionedFrom?: MissionStatus;
 }
 

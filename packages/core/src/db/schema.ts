@@ -18,7 +18,13 @@ export const missions = sqliteTable("missions", {
   approvedBy: text("approved_by"),
   executionScope: text("execution_scope"),
   approvalAuditId: text("approval_audit_id"),
-});
+  executionLeaseOwner: text("execution_lease_owner"),
+  executionLeaseToken: integer("execution_lease_token").notNull().default(0),
+  executionLeaseExpiresAt: text("execution_lease_expires_at"),
+  executionHeartbeatAt: text("execution_heartbeat_at"),
+}, (table) => [
+  index("idx_missions_lease").on(table.executionLeaseOwner, table.executionLeaseExpiresAt),
+]);
 
 export const tasks = sqliteTable("tasks", {
   id: text("id").primaryKey(),

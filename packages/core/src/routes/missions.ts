@@ -655,8 +655,8 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
       if (err instanceof EntityNotFoundError) {
         return reply.status(404).send({ error: "NotFound", message: err.message });
       }
-      if (err && typeof err === "object" && (err as any).name === "ConflictError") {
-        return reply.status(409).send({ error: "Conflict", message: (err as any).message });
+      if (err && typeof err === "object" && ((err as any).name === "ConflictError" || (err as any).name === "LeaseIntegrityError")) {
+        return reply.status(409).send({ error: (err as any).name === "LeaseIntegrityError" ? "LeaseIntegrityError" : "Conflict", message: (err as any).message });
       }
       if (err instanceof InvalidStateTransitionError) {
         return reply.status(400).send({ error: "InvalidStateTransition", message: err.message });

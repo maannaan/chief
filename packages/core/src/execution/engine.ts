@@ -30,9 +30,21 @@ import {
   SequentialDagScheduler,
   type ExecuteMissionOptions,
   ConflictError,
+  LeaseIntegrityError,
+  LEASE_TTL_MS,
+  HEARTBEAT_INTERVAL_MS,
+  type ExecutionLease,
 } from "./scheduler.js";
 
-export { ConflictError, SequentialDagScheduler, type ExecuteMissionOptions };
+export {
+  ConflictError,
+  LeaseIntegrityError,
+  SequentialDagScheduler,
+  type ExecuteMissionOptions,
+  LEASE_TTL_MS,
+  HEARTBEAT_INTERVAL_MS,
+  type ExecutionLease,
+};
 
 export interface ToolInvocationContext {
   missionId: string;

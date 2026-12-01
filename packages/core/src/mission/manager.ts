@@ -200,6 +200,10 @@ export class MissionManager {
       approvedBy: record.approvedBy ?? undefined,
       executionScope: (record.executionScope as ExecutionScope) ?? undefined,
       approvalAuditId: record.approvalAuditId ?? undefined,
+      executionLeaseOwner: record.executionLeaseOwner ?? undefined,
+      executionLeaseToken: record.executionLeaseToken ?? 0,
+      executionLeaseExpiresAt: record.executionLeaseExpiresAt ?? undefined,
+      executionHeartbeatAt: record.executionHeartbeatAt ?? undefined,
     };
   }
 
@@ -264,6 +268,10 @@ export class MissionManager {
         approvedBy: record.approvedBy ?? undefined,
         executionScope: (record.executionScope as ExecutionScope) ?? undefined,
         approvalAuditId: record.approvalAuditId ?? undefined,
+        executionLeaseOwner: record.executionLeaseOwner ?? undefined,
+        executionLeaseToken: record.executionLeaseToken ?? 0,
+        executionLeaseExpiresAt: record.executionLeaseExpiresAt ?? undefined,
+        executionHeartbeatAt: record.executionHeartbeatAt ?? undefined,
       });
     }
 
