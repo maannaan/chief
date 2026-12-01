@@ -21,7 +21,35 @@ import {
 import type { ExecutionEngine } from "./engine.js";
 import { computePlanHash, PlanValidationError } from "./plan-hash.js";
 import { SecurityBoundaryError, type WorkspaceRegistry } from "../security/jail.js";
-import type { AuditLogger } from "../security/audit.js";
+import { redactSensitiveCredentials, type AuditLogger } from "../security/audit.js";
+
+const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<ToolName>([
+  "list_directory",
+  "read_file",
+  "search_files",
+  "inspect_diff",
+]);
+
+function isUncertainErrorMessage(errorMessage: unknown): boolean {
+  if (typeof errorMessage !== "string") return false;
+  return (
+    errorMessage.includes('"code":"UNCERTAIN_OUTCOME"') ||
+    errorMessage.includes('"code": "UNCERTAIN_OUTCOME"')
+  );
+}
+
+function hasValidActiveLeaseRow(row: any, nowMs: number): boolean {
+  if (!row) return false;
+  const hasOwner =
+    typeof row.execution_lease_owner === "string" &&
+    row.execution_lease_owner.trim().length > 0;
+  const parsedExpiry =
+    typeof row.execution_lease_expires_at === "string" &&
+    row.execution_lease_expires_at.trim().length > 0
+      ? Date.parse(row.execution_lease_expires_at)
+      : NaN;
+  return hasOwner && Number.isFinite(parsedExpiry) && parsedExpiry > nowMs;
+}
 
 export const LEASE_TTL_MS = 30000; // 30 seconds
 export const HEARTBEAT_INTERVAL_MS = 10000; // 10 seconds
@@ -631,72 +659,484 @@ export class SequentialDagScheduler {
   }
 
   /**
-   * Scans SQLite for interrupted in-progress tasks after a server reboot/crash.
-   * Marks uncertain tasks as UNCERTAIN_OUTCOME without automatic replay.
+   * Scans SQLite on startup for interrupted executions using persistent lease state:
+   * - Never steals or reconciles missions holding a valid active lease.
+   * - Classifies interrupted IN_PROGRESS tasks (read-only vs side-effect-capable) and VERIFYING tasks.
+   * - Applies existing approval expiry semantics while preserving valid WAITING_APPROVAL missions.
+   * - Reconciles missions only after classifying tasks and fences out stale workers monotonically.
+   * - Fully transactional per mission and idempotent across repeated invocations.
    */
   public async scanAndReconcileInterruptedExecutions(): Promise<{
     reconciledTasks: number;
     reconciledMissions: number;
+    skippedActiveLeases: number;
+    preservedWaitingApproval: number;
   }> {
     const dbCtx = this.missionManager["dbCtx"];
-    const now = new Date().toISOString();
 
-    const inProgressTasks = dbCtx.sqlite
-      .prepare("SELECT * FROM tasks WHERE status = 'IN_PROGRESS'")
-      .all() as any[];
-
-    const executingMissions = dbCtx.sqlite
-      .prepare("SELECT * FROM missions WHERE status = 'EXECUTING'")
-      .all() as any[];
+    const candidateRows = dbCtx.sqlite
+      .prepare(`
+        SELECT id FROM missions WHERE status IN ('EXECUTING', 'WAITING_APPROVAL')
+        UNION
+        SELECT DISTINCT mission_id AS id FROM tasks WHERE status IN ('IN_PROGRESS', 'VERIFYING')
+      `)
+      .all() as Array<{ id: string }>;
 
     let reconciledTasks = 0;
-    for (const t of inProgressTasks) {
-      const uncertainPayload = JSON.stringify({
-        code: "UNCERTAIN_OUTCOME",
-        reason:
-          "Server terminated abruptly while executing a side-effecting operation. The workspace state could not be verified.",
-        interruptedAt: now,
-        sideEffectType: t.current_tool ?? "unknown",
-        requiresManualReconciliation: true,
-      });
-
-      dbCtx.sqlite
-        .prepare(
-          "UPDATE tasks SET status = 'FAILED', error_message = ?, completed_at = ? WHERE id = ?"
-        )
-        .run(uncertainPayload, now, t.id);
-
-      this.missionManager["emitEvent"]({
-        type: "task_status",
-        taskId: t.id,
-        status: "FAILED",
-        timestamp: now,
-      });
-      reconciledTasks++;
-    }
-
     let reconciledMissions = 0;
-    for (const m of executingMissions) {
-      dbCtx.sqlite
-        .prepare(
-          "UPDATE missions SET status = 'FAILED', failure_reason = ?, completed_at = ? WHERE id = ?"
-        )
-        .run(
-          "Mission interrupted by server restart with uncertain task outcome.",
-          now,
-          m.id
+    let skippedActiveLeases = 0;
+    let preservedWaitingApproval = 0;
+
+    for (const candidate of candidateRows) {
+      const missionId = candidate.id;
+      if (this.activeExecutions.has(missionId)) {
+        skippedActiveLeases++;
+        continue;
+      }
+
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const pendingEvents: any[] = [];
+      let missionTasksReconciled = 0;
+      let missionReconciled = false;
+      let waitingPreserved = false;
+
+      dbCtx.sqlite.exec("BEGIN IMMEDIATE TRANSACTION;");
+      try {
+        if (this.activeExecutions.has(missionId)) {
+          dbCtx.sqlite.exec("ROLLBACK;");
+          skippedActiveLeases++;
+          continue;
+        }
+
+        const missionRow = dbCtx.sqlite
+          .prepare(
+            `SELECT id, status, cancelled_at, plan_hash, workspace_root,
+                    execution_lease_owner, execution_lease_token, execution_lease_expires_at
+             FROM missions WHERE id = ?`
+          )
+          .get(missionId) as any;
+
+        if (!missionRow) {
+          dbCtx.sqlite.exec("ROLLBACK;");
+          continue;
+        }
+
+        // Preserve any execution with a valid active lease
+        if (hasValidActiveLeaseRow(missionRow, nowMs)) {
+          dbCtx.sqlite.exec("ROLLBACK;");
+          skippedActiveLeases++;
+          continue;
+        }
+
+        const safeWorkspaceRoot = (() => {
+          if (!missionRow.workspace_root || typeof missionRow.workspace_root !== "string") {
+            return process.cwd();
+          }
+          try {
+            return fs.realpathSync(missionRow.workspace_root);
+          } catch {
+            return missionRow.workspace_root;
+          }
+        })();
+
+        const insertAuditSync = (entry: {
+          taskId: string;
+          agentRole: string;
+          toolName: string;
+          operation: string;
+          targetPathOrCommand: string;
+          approvalId?: string | null;
+          approvalDecision: "AUTO_APPROVED" | "HUMAN_APPROVED" | "REJECTED" | "BLOCKED_POLICY";
+          status: "SUCCESS" | "FAILED" | "BLOCKED" | "TIMEOUT";
+          blockReason?: string | null;
+          outputSummary?: string | null;
+        }) => {
+          const bound = (val?: string | null): string | null => {
+            if (!val) return null;
+            const sanitized = redactSensitiveCredentials(val);
+            return sanitized.length > 20 * 1024
+              ? sanitized.slice(0, 20 * 1024) + "\n...[audit output truncated]"
+              : sanitized;
+          };
+
+          dbCtx.sqlite
+            .prepare(`
+              INSERT INTO audit_logs (
+                id, mission_id, task_id, agent_role, tool_name, operation,
+                workspace_root, target_path_or_command, approval_id, approval_decision,
+                status, block_reason, exit_code, output_summary, started_at, completed_at, duration_ms
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0);
+            `)
+            .run(
+              `audit_${randomUUID()}`,
+              missionId,
+              entry.taskId,
+              entry.agentRole,
+              entry.toolName,
+              entry.operation,
+              safeWorkspaceRoot,
+              bound(entry.targetPathOrCommand) ?? missionId,
+              entry.approvalId ?? null,
+              entry.approvalDecision,
+              entry.status,
+              bound(entry.blockReason),
+              bound(entry.outputSummary),
+              now,
+              now
+            );
+        };
+
+        const taskRows = dbCtx.sqlite
+          .prepare("SELECT * FROM tasks WHERE mission_id = ? ORDER BY sequence_order ASC, id ASC")
+          .all(missionId) as any[];
+
+        let hasUncertainOutcome = false;
+        let hasInterruptedReadOnly = false;
+        let expiredApprovalsCount = 0;
+
+        for (const t of taskRows) {
+          if (t.status === "IN_PROGRESS") {
+            const isKnownReadOnly =
+              typeof t.current_tool === "string" && READ_ONLY_TOOLS.has(t.current_tool);
+
+            const errorPayload = isKnownReadOnly
+              ? JSON.stringify({
+                  code: "INTERRUPTED_FAILURE",
+                  reason: `Server terminated abruptly while executing read-only inspection tool '${t.current_tool}'. No workspace side effects occurred.`,
+                  interruptedAt: now,
+                  sideEffectType: "none",
+                  toolName: t.current_tool,
+                  previousTaskStatus: "IN_PROGRESS",
+                  requiresManualReconciliation: false,
+                })
+              : JSON.stringify({
+                  code: "UNCERTAIN_OUTCOME",
+                  reason:
+                    "Server terminated abruptly while executing a side-effect-capable operation. The workspace state could not be verified.",
+                  interruptedAt: now,
+                  sideEffectType: t.current_tool ?? "unknown",
+                  toolName: t.current_tool ?? undefined,
+                  previousTaskStatus: "IN_PROGRESS",
+                  requiresManualReconciliation: true,
+                });
+
+            if (isKnownReadOnly) {
+              hasInterruptedReadOnly = true;
+            } else {
+              hasUncertainOutcome = true;
+            }
+
+            const taskUpdate = dbCtx.sqlite
+              .prepare(
+                "UPDATE tasks SET status = 'FAILED', error_message = ?, completed_at = ? WHERE id = ? AND status = 'IN_PROGRESS'"
+              )
+              .run(errorPayload, now, t.id);
+
+            if (taskUpdate.changes === 1) {
+              missionTasksReconciled++;
+              pendingEvents.push({
+                type: "task_status",
+                taskId: t.id,
+                status: "FAILED",
+                timestamp: now,
+              });
+              insertAuditSync({
+                taskId: t.id,
+                agentRole: t.agent_role ?? "engineer",
+                toolName: t.current_tool ?? "execute_approved_command",
+                operation: "task_crash_recovery",
+                targetPathOrCommand: t.current_tool ?? t.id,
+                approvalId: t.current_approval_id ?? null,
+                approvalDecision: "BLOCKED_POLICY",
+                status: "FAILED",
+                blockReason: isKnownReadOnly
+                  ? `Interrupted read-only task (${t.current_tool})`
+                  : "Interrupted side-effect-capable task classified as UNCERTAIN_OUTCOME",
+                outputSummary: errorPayload,
+              });
+            }
+          } else if (t.status === "VERIFYING") {
+            hasUncertainOutcome = true;
+            const errorPayload = JSON.stringify({
+              code: "UNCERTAIN_OUTCOME",
+              reason:
+                "Server terminated abruptly during task verification before outcome could be finalized. Workspace and verification state could not be verified.",
+              interruptedAt: now,
+              sideEffectType: t.current_tool ?? "verification",
+              toolName: t.current_tool ?? undefined,
+              previousTaskStatus: "VERIFYING",
+              requiresManualReconciliation: true,
+            });
+
+            const taskUpdate = dbCtx.sqlite
+              .prepare(
+                "UPDATE tasks SET status = 'FAILED', error_message = ?, completed_at = ? WHERE id = ? AND status = 'VERIFYING'"
+              )
+              .run(errorPayload, now, t.id);
+
+            if (taskUpdate.changes === 1) {
+              missionTasksReconciled++;
+              pendingEvents.push({
+                type: "task_status",
+                taskId: t.id,
+                status: "FAILED",
+                timestamp: now,
+              });
+              insertAuditSync({
+                taskId: t.id,
+                agentRole: t.agent_role ?? "reviewer",
+                toolName: t.current_tool ?? "run_approved_verification",
+                operation: "task_crash_recovery",
+                targetPathOrCommand: t.current_tool ?? t.id,
+                approvalId: t.current_approval_id ?? null,
+                approvalDecision: "BLOCKED_POLICY",
+                status: "FAILED",
+                blockReason:
+                  "Interrupted VERIFYING task classified conservatively as UNCERTAIN_OUTCOME",
+                outputSummary: JSON.stringify({
+                  classification: "UNCERTAIN_OUTCOME",
+                  previousTaskStatus: "VERIFYING",
+                  toolName: t.current_tool ?? null,
+                  currentApprovalId: t.current_approval_id ?? null,
+                  preservedOutputSummary: t.output_summary ?? null,
+                  interruptedAt: now,
+                }),
+              });
+            }
+          } else if (t.status === "WAITING_APPROVAL" && t.current_approval_id) {
+            const apprRow = dbCtx.sqlite
+              .prepare("SELECT id, status, expires_at FROM approvals WHERE id = ?")
+              .get(t.current_approval_id) as any;
+
+            if (apprRow && apprRow.status === "PENDING") {
+              const parsedApprExpiry =
+                typeof apprRow.expires_at === "string" ? Date.parse(apprRow.expires_at) : NaN;
+              if (Number.isFinite(parsedApprExpiry) && parsedApprExpiry <= nowMs) {
+                const expRes = dbCtx.sqlite
+                  .prepare("UPDATE approvals SET status = 'EXPIRED' WHERE id = ? AND status = 'PENDING'")
+                  .run(apprRow.id);
+                if (expRes.changes === 1) {
+                  expiredApprovalsCount++;
+                }
+              }
+            }
+          }
+        }
+
+        // Re-evaluate post-classification task state for this mission
+        const refreshedTasks = dbCtx.sqlite
+          .prepare("SELECT status, error_message FROM tasks WHERE mission_id = ?")
+          .all(missionId) as Array<{ status: string; error_message: string | null }>;
+
+        const anyUncertainTotal =
+          hasUncertainOutcome ||
+          refreshedTasks.some(
+            (t) => t.status === "FAILED" && isUncertainErrorMessage(t.error_message)
+          );
+        const anyFailedTotal =
+          missionTasksReconciled > 0 || refreshedTasks.some((t) => t.status === "FAILED");
+        const anyWaitingApproval = refreshedTasks.some((t) => t.status === "WAITING_APPROVAL");
+        const hadStaleLease = Boolean(
+          (missionRow.execution_lease_owner !== null &&
+            missionRow.execution_lease_owner !== undefined &&
+            missionRow.execution_lease_owner !== "") ||
+            (missionRow.execution_lease_expires_at !== null &&
+              missionRow.execution_lease_expires_at !== undefined &&
+              missionRow.execution_lease_expires_at !== "")
         );
 
-      this.missionManager["emitEvent"]({
-        type: "mission_status",
-        missionId: m.id,
-        status: "FAILED",
-        timestamp: now,
-      });
-      reconciledMissions++;
+        const prevToken = Number(missionRow.execution_lease_token ?? 0);
+
+        if (missionRow.status === "EXECUTING" && !missionRow.cancelled_at) {
+          if (anyFailedTotal) {
+            const failureReason = anyUncertainTotal
+              ? "Mission interrupted by server restart with uncertain task outcome."
+              : "Mission interrupted by server restart while executing read-only task(s).";
+
+            const mUpdate = dbCtx.sqlite
+              .prepare(`
+                UPDATE missions
+                SET
+                  status = 'FAILED',
+                  failure_reason = ?,
+                  completed_at = ?,
+                  execution_lease_owner = NULL,
+                  execution_lease_expires_at = NULL,
+                  execution_lease_token = COALESCE(execution_lease_token, 0) + 1,
+                  execution_heartbeat_at = ?
+                WHERE id = ? AND status = 'EXECUTING';
+              `)
+              .run(failureReason, now, now, missionId);
+
+            if (mUpdate.changes === 1) {
+              missionReconciled = true;
+              pendingEvents.push({
+                type: "mission_status",
+                missionId,
+                status: "FAILED",
+                timestamp: now,
+              });
+              insertAuditSync({
+                taskId: "mission_root",
+                agentRole: "reviewer",
+                toolName: "execute_approved_command",
+                operation: "mission_crash_recovery",
+                targetPathOrCommand: missionRow.plan_hash ?? missionId,
+                approvalDecision: "BLOCKED_POLICY",
+                status: "FAILED",
+                blockReason: failureReason,
+                outputSummary: JSON.stringify({
+                  previousMissionStatus: "EXECUTING",
+                  recoveredStatus: "FAILED",
+                  reconciledTaskCount: missionTasksReconciled,
+                  hasUncertainOutcome: anyUncertainTotal,
+                  hasInterruptedReadOnly,
+                  previousLeaseOwner: missionRow.execution_lease_owner ?? null,
+                  previousFencingToken: prevToken,
+                  newFencingToken: prevToken + 1,
+                  recoveredAt: now,
+                }),
+              });
+            }
+          } else if (anyWaitingApproval) {
+            const mUpdate = dbCtx.sqlite
+              .prepare(`
+                UPDATE missions
+                SET
+                  status = 'WAITING_APPROVAL',
+                  execution_lease_owner = NULL,
+                  execution_lease_expires_at = NULL,
+                  execution_lease_token = COALESCE(execution_lease_token, 0) + 1,
+                  execution_heartbeat_at = ?
+                WHERE id = ? AND status = 'EXECUTING';
+              `)
+              .run(now, missionId);
+
+            if (mUpdate.changes === 1) {
+              missionReconciled = true;
+              waitingPreserved = true;
+              pendingEvents.push({
+                type: "mission_status",
+                missionId,
+                status: "WAITING_APPROVAL",
+                timestamp: now,
+              });
+              insertAuditSync({
+                taskId: "mission_root",
+                agentRole: "reviewer",
+                toolName: "execute_approved_command",
+                operation: "mission_crash_recovery",
+                targetPathOrCommand: missionRow.plan_hash ?? missionId,
+                approvalDecision: "BLOCKED_POLICY",
+                status: "SUCCESS",
+                outputSummary: JSON.stringify({
+                  previousMissionStatus: "EXECUTING",
+                  recoveredStatus: "WAITING_APPROVAL",
+                  expiredApprovalsCount,
+                  previousLeaseOwner: missionRow.execution_lease_owner ?? null,
+                  previousFencingToken: prevToken,
+                  newFencingToken: prevToken + 1,
+                  recoveredAt: now,
+                }),
+              });
+            }
+          } else if (hadStaleLease) {
+            // Do not mark mission FAILED solely because its lease expired when no tasks failed or were interrupted;
+            // clear stale lease and bump fencing token to fence out any stale worker.
+            const mUpdate = dbCtx.sqlite
+              .prepare(`
+                UPDATE missions
+                SET
+                  execution_lease_owner = NULL,
+                  execution_lease_expires_at = NULL,
+                  execution_lease_token = COALESCE(execution_lease_token, 0) + 1,
+                  execution_heartbeat_at = ?
+                WHERE id = ? AND status = 'EXECUTING';
+              `)
+              .run(now, missionId);
+
+            if (mUpdate.changes === 1) {
+              missionReconciled = true;
+              insertAuditSync({
+                taskId: "mission_root",
+                agentRole: "reviewer",
+                toolName: "execute_approved_command",
+                operation: "mission_lease_recovery",
+                targetPathOrCommand: missionRow.plan_hash ?? missionId,
+                approvalDecision: "BLOCKED_POLICY",
+                status: "SUCCESS",
+                outputSummary: JSON.stringify({
+                  previousMissionStatus: "EXECUTING",
+                  recoveredStatus: "EXECUTING",
+                  reason: "Cleared expired lease without interrupted tasks; mission remains resumable.",
+                  previousLeaseOwner: missionRow.execution_lease_owner ?? null,
+                  previousFencingToken: prevToken,
+                  newFencingToken: prevToken + 1,
+                  recoveredAt: now,
+                }),
+              });
+            }
+          }
+        } else if (missionRow.status === "WAITING_APPROVAL") {
+          waitingPreserved = true;
+          if (hadStaleLease) {
+            dbCtx.sqlite
+              .prepare(`
+                UPDATE missions
+                SET
+                  execution_lease_owner = NULL,
+                  execution_lease_expires_at = NULL,
+                  execution_lease_token = COALESCE(execution_lease_token, 0) + 1,
+                  execution_heartbeat_at = ?
+                WHERE id = ? AND status = 'WAITING_APPROVAL';
+              `)
+              .run(now, missionId);
+          }
+        } else if (hadStaleLease) {
+          // Clear any stray stale lease on other non-EXECUTING missions whose orphan tasks were reconciled
+          dbCtx.sqlite
+            .prepare(`
+              UPDATE missions
+              SET
+                execution_lease_owner = NULL,
+                execution_lease_expires_at = NULL,
+                execution_lease_token = COALESCE(execution_lease_token, 0) + 1,
+                execution_heartbeat_at = ?
+              WHERE id = ?;
+            `)
+            .run(now, missionId);
+        }
+
+        dbCtx.sqlite.exec("COMMIT;");
+      } catch (err) {
+        try {
+          dbCtx.sqlite.exec("ROLLBACK;");
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
+      }
+
+      if (waitingPreserved) {
+        preservedWaitingApproval++;
+      }
+      reconciledTasks += missionTasksReconciled;
+      if (missionReconciled) {
+        reconciledMissions++;
+      }
+
+      for (const evt of pendingEvents) {
+        this.missionManager["emitEvent"](evt);
+      }
     }
 
-    return { reconciledTasks, reconciledMissions };
+    return {
+      reconciledTasks,
+      reconciledMissions,
+      skippedActiveLeases,
+      preservedWaitingApproval,
+    };
   }
 
   /**

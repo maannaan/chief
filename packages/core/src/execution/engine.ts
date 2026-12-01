@@ -205,6 +205,8 @@ export class ExecutionEngine {
   public async scanAndReconcileInterruptedExecutions(): Promise<{
     reconciledTasks: number;
     reconciledMissions: number;
+    skippedActiveLeases: number;
+    preservedWaitingApproval: number;
   }> {
     return this.scheduler.scanAndReconcileInterruptedExecutions();
   }
