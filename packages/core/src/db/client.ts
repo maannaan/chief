@@ -394,6 +394,7 @@ export function initDatabase(dbPath?: string): DatabaseContext {
 
   // Performance & integrity pragmas
   sqlite.exec("PRAGMA journal_mode = WAL;");
+  sqlite.exec("PRAGMA busy_timeout = 5000;");
   sqlite.exec("PRAGMA foreign_keys = ON;");
 
   // Run versioned migrations (SEC-07)

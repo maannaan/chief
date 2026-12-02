@@ -462,8 +462,19 @@ export async function executeControlledCommand(
     ...extraEnv,
   };
 
+  if (signal?.aborted) {
+    throw new ProcessExecutionError(
+      `Process execution aborted before start: '${executable} ${args.join(" ")}'`,
+      null,
+      "",
+      ""
+    );
+  }
+
   const startTime = Date.now();
   let timedOut = false;
+  let aborted = false;
+  let settled = false;
   let child: ChildProcess | null = null;
 
   return new Promise<ProcessExecutionResult>((resolve, reject) => {
@@ -471,6 +482,19 @@ export async function executeControlledCommand(
     let stderrBuffer = "";
     let stdoutTruncated = false;
     let stderrTruncated = false;
+    let timer: NodeJS.Timeout | undefined;
+    let onAbort: (() => void) | undefined;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (signal && onAbort) {
+        signal.removeEventListener("abort", onAbort);
+        onAbort = undefined;
+      }
+    };
 
     // SPAWN WITH NEVER SHELL: TRUE, detached: true for process group leadership
     try {
@@ -481,6 +505,7 @@ export async function executeControlledCommand(
         detached: true, // Creates a dedicated process group for clean tree termination (SEC-06)
       });
     } catch (err) {
+      cleanup();
       return reject(
         new SecurityBoundaryError(
           `Failed to spawn executable '${targetExecutable}': ${
@@ -491,6 +516,7 @@ export async function executeControlledCommand(
     }
 
     if (!child.pid) {
+      cleanup();
       return reject(
         new SecurityBoundaryError(
           `Process '${executable}' failed to start (no PID assigned).`
@@ -501,16 +527,22 @@ export async function executeControlledCommand(
     const pid = child.pid;
 
     // 5. Configurable Timeout Enforcer
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       timedOut = true;
       killProcessTree(pid);
     }, timeoutMs);
 
-    // 6. External AbortSignal handler
+    // 6. External AbortSignal handler (cleaned up on all terminal paths)
     if (signal) {
-      signal.addEventListener("abort", () => {
+      onAbort = () => {
+        if (aborted) return;
+        aborted = true;
         killProcessTree(pid);
-      });
+      };
+      signal.addEventListener("abort", onAbort);
+      if (signal.aborted) {
+        onAbort();
+      }
     }
 
     child.stdout?.on("data", (chunk: Buffer) => {
@@ -534,14 +566,28 @@ export async function executeControlledCommand(
     });
 
     child.on("error", (err) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (aborted) {
+        return reject(
+          new ProcessExecutionError(
+            `Process execution aborted: '${executable} ${args.join(" ")}'`,
+            -1,
+            stdoutBuffer,
+            stderrBuffer
+          )
+        );
+      }
       reject(err);
     });
 
     child.on("close", (code) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
       const durationMs = Date.now() - startTime;
-      const exitCode = code ?? (timedOut ? -1 : 0);
+      const exitCode = code ?? (timedOut || aborted ? -1 : 0);
 
       if (timedOut) {
         return reject(
@@ -549,6 +595,17 @@ export async function executeControlledCommand(
             `Process execution timed out after ${timeoutMs}ms: '${executable} ${args.join(
               " "
             )}'`,
+            exitCode,
+            stdoutBuffer,
+            stderrBuffer
+          )
+        );
+      }
+
+      if (aborted) {
+        return reject(
+          new ProcessExecutionError(
+            `Process execution aborted: '${executable} ${args.join(" ")}'`,
             exitCode,
             stdoutBuffer,
             stderrBuffer
