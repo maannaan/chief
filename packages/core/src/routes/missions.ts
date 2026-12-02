@@ -147,6 +147,17 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
   options
 ) => {
   const { missionManager, missionPlanner } = options;
+  const activeSseStreams = new Set<() => void>();
+
+  const closeAllSseStreams = async () => {
+    for (const closeStream of [...activeSseStreams]) {
+      closeStream();
+    }
+    activeSseStreams.clear();
+  };
+
+  fastify.addHook("preClose", closeAllSseStreams);
+  fastify.addHook("onClose", closeAllSseStreams);
 
   // POST /api/missions/plan - Generate a plan for an objective and persist in PLANNING status
   fastify.post<{
@@ -515,40 +526,68 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
     reply.raw.setHeader("Connection", "keep-alive");
     reply.raw.flushHeaders();
 
-    const safeWrite = (data: string): boolean => {
-      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
-        try {
-          return reply.raw.write(data);
-        } catch {
-          return false;
-        }
+    let cleanedUp = false;
+    let heartbeatTimer: NodeJS.Timeout | undefined;
+    let unsubscribe: () => void = () => {};
+
+    const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = undefined;
       }
-      return false;
+      unsubscribe();
+      activeSseStreams.delete(closeAndCleanup);
     };
 
-    // Initial connection acknowledgment
-    safeWrite(`: connected ${new Date().toISOString()}\n\n`);
+    const closeAndCleanup = () => {
+      cleanup();
+      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+        try {
+          reply.raw.end();
+        } catch {
+          // Ignore stream end errors during shutdown
+        }
+      }
+    };
+
+    const safeWrite = (data: string): boolean => {
+      if (cleanedUp || reply.raw.destroyed || reply.raw.writableEnded) {
+        cleanup();
+        return false;
+      }
+      try {
+        const ok = reply.raw.write(data);
+        if (!ok) {
+          cleanup();
+        }
+        return ok;
+      } catch {
+        cleanup();
+        return false;
+      }
+    };
+
+    activeSseStreams.add(closeAndCleanup);
+    request.raw.on("close", cleanup);
+    reply.raw.on("close", cleanup);
+    reply.raw.on("error", cleanup);
 
     // 20-second keepalive heartbeat to prevent proxy and browser timeouts
-    const heartbeatTimer = setInterval(() => {
-      const ok = safeWrite(`: heartbeat ${new Date().toISOString()}\n\n`);
-      if (!ok) {
-        clearInterval(heartbeatTimer);
-      }
+    heartbeatTimer = setInterval(() => {
+      safeWrite(`: heartbeat ${new Date().toISOString()}\n\n`);
     }, 20000);
+    if (typeof heartbeatTimer.unref === "function") {
+      heartbeatTimer.unref();
+    }
 
-    const unsubscribe = missionManager.subscribe((event) => {
-      const ok = safeWrite(`data: ${JSON.stringify(event)}\n\n`);
-      if (!ok) {
-        clearInterval(heartbeatTimer);
-      }
+    unsubscribe = missionManager.subscribe((event) => {
+      safeWrite(`data: ${JSON.stringify(event)}\n\n`);
     });
 
-    // Cleanup resources when client disconnects
-    request.raw.on("close", () => {
-      clearInterval(heartbeatTimer);
-      unsubscribe();
-    });
+    // Initial connection acknowledgment (if this fails, cleanup runs immediately)
+    safeWrite(`: connected ${new Date().toISOString()}\n\n`);
   });
 
   // POST /api/missions/:id/approve - Explicit human approval of mission plan

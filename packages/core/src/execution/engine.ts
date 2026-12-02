@@ -212,6 +212,22 @@ export class ExecutionEngine {
   }
 
   /**
+   * Gracefully aborts and drains active mission executions within a bounded timeout.
+   */
+  public async shutdown(
+    timeoutMs?: number
+  ): Promise<{ abortedCount: number; timedOut: boolean }> {
+    return this.scheduler.shutdown(timeoutMs);
+  }
+
+  /**
+   * Resolves once all currently active mission executions have settled.
+   */
+  public async whenDrained(): Promise<void> {
+    return this.scheduler.whenDrained();
+  }
+
+  /**
    * Reconciles interrupted tasks on server startup.
    */
   public async scanAndReconcileInterruptedExecutions(): Promise<{

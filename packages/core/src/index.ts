@@ -293,7 +293,7 @@ export async function buildServer(options?: BuildServerOptions): Promise<ServerI
     return reply.status(200).send(staticPayload);
   });
 
-  await server.register(healthRoutes);
+  await server.register(healthRoutes, { dbCtx });
   await server.register(missionRoutes, {
     missionManager,
     missionPlanner,
@@ -320,6 +320,40 @@ export async function buildServer(options?: BuildServerOptions): Promise<ServerI
   // Reconcile any interrupted executions from prior crash/shutdown
   await executionEngine.scanAndReconcileInterruptedExecutions();
 
+  let dbClosed = false;
+  const closeDbOnce = () => {
+    if (dbClosed) return;
+    dbClosed = true;
+    try {
+      dbCtx.close();
+    } catch {
+      // Ignore if database is already closed
+    }
+  };
+
+  let shutdownResult: { abortedCount: number; timedOut: boolean } | null = null;
+  server.addHook("preClose", async () => {
+    shutdownResult = await executionEngine.shutdown(5000);
+  });
+
+  let shutdownCompleted = false;
+  server.addHook("onClose", async () => {
+    if (shutdownCompleted) return;
+    shutdownCompleted = true;
+    const res = shutdownResult ?? (await executionEngine.shutdown(5000));
+    if (!res.timedOut) {
+      closeDbOnce();
+    } else {
+      server.log.warn(
+        { abortedCount: res.abortedCount },
+        "Shutdown timeout expired while executions are still settling; deferring SQLite close until drain."
+      );
+      void executionEngine.whenDrained().finally(() => {
+        closeDbOnce();
+      });
+    }
+  });
+
   return {
     server,
     dbCtx,
@@ -340,6 +374,24 @@ export async function buildServer(options?: BuildServerOptions): Promise<ServerI
 
 async function start() {
   const { server } = await buildServer();
+
+  let shutdownPromise: Promise<void> | null = null;
+  const handleSignal = (signal: string) => {
+    if (shutdownPromise) return;
+    server.log.info({ signal }, "Received shutdown signal; closing server gracefully...");
+    shutdownPromise = (async () => {
+      try {
+        await server.close();
+      } catch (err) {
+        server.log.error(err, "Error during graceful shutdown");
+        process.exitCode = 1;
+      }
+    })();
+  };
+
+  process.once("SIGINT", () => handleSignal("SIGINT"));
+  process.once("SIGTERM", () => handleSignal("SIGTERM"));
+
   try {
     const address = await server.listen({ port: PORT, host: HOST });
     console.log(`[CHIEF Core] Backend server running at ${address}`);

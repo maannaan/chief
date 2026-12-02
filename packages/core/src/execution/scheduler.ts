@@ -63,6 +63,9 @@ export interface ExecuteMissionOptions {
 export class SequentialDagScheduler {
   private activeExecutions = new Set<string>();
   private abortControllers = new Map<string, AbortController>();
+  private activeExecutionPromises = new Map<string, Promise<void>>();
+  private shuttingDown = false;
+  private inFlightShutdown: Promise<{ abortedCount: number; timedOut: boolean }> | null = null;
 
   constructor(
     private executionEngine: ExecutionEngine,
@@ -1301,6 +1304,12 @@ export class SequentialDagScheduler {
   public async executeMission(options: ExecuteMissionOptions): Promise<Mission> {
     const { missionId } = options;
 
+    if (this.shuttingDown) {
+      throw new ConflictError(
+        `Server is shutting down; new execution for mission '${missionId}' is rejected.`
+      );
+    }
+
     // 1. Synchronous In-Process Reservation (closes TOCTOU race window before first await)
     if (this.activeExecutions.has(missionId)) {
       throw new ConflictError(
@@ -1308,6 +1317,12 @@ export class SequentialDagScheduler {
       );
     }
     this.activeExecutions.add(missionId);
+
+    let resolveExecDone!: () => void;
+    const execDonePromise = new Promise<void>((res) => {
+      resolveExecDone = res;
+    });
+    this.activeExecutionPromises.set(missionId, execDonePromise);
 
     const controller = new AbortController();
     this.abortControllers.set(missionId, controller);
@@ -1901,7 +1916,75 @@ export class SequentialDagScheduler {
       }
       this.activeExecutions.delete(missionId);
       this.abortControllers.delete(missionId);
+      this.activeExecutionPromises.delete(missionId);
+      resolveExecDone();
     }
+  }
+
+  /**
+   * Idempotent, bounded graceful shutdown:
+   * - Stops accepting new mission executions.
+   * - Aborts all active in-process execution controllers (propagating to child process trees).
+   * - Waits up to `timeoutMs` for active executions to release leases and settle.
+   */
+  public async shutdown(
+    timeoutMs = 5000
+  ): Promise<{ abortedCount: number; timedOut: boolean }> {
+    this.shuttingDown = true;
+
+    if (this.inFlightShutdown) {
+      return this.inFlightShutdown;
+    }
+
+    const controllers = [...this.abortControllers.values()];
+    for (const ctrl of controllers) {
+      if (!ctrl.signal.aborted) {
+        ctrl.abort();
+      }
+    }
+
+    const pending = [...this.activeExecutionPromises.values()];
+    if (pending.length === 0) {
+      return { abortedCount: controllers.length, timedOut: false };
+    }
+
+    const runShutdown = async (): Promise<{ abortedCount: number; timedOut: boolean }> => {
+      let timedOut = false;
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              resolve();
+            }, timeoutMs);
+            if (typeof timer.unref === "function") {
+              timer.unref();
+            }
+          }),
+        ]);
+      } finally {
+        if (timer) {
+          clearTimeout(timer);
+        }
+        this.inFlightShutdown = null;
+      }
+
+      return { abortedCount: controllers.length, timedOut };
+    };
+
+    this.inFlightShutdown = runShutdown();
+    return this.inFlightShutdown;
+  }
+
+  /**
+   * Resolves once all currently active execution promises have settled.
+   */
+  public async whenDrained(): Promise<void> {
+    const pending = [...this.activeExecutionPromises.values()];
+    if (pending.length === 0) return;
+    await Promise.allSettled(pending);
   }
 
   private checkDependencies(
