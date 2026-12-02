@@ -141,7 +141,9 @@ export class ApprovalEngine {
     const now = new Date();
     const respondedAt = now.toISOString();
 
+    let txActive = false;
     this.dbCtx.sqlite.exec("BEGIN IMMEDIATE TRANSACTION;");
+    txActive = true;
     let updatedRow: any;
     try {
       const record = this.dbCtx.sqlite
@@ -162,6 +164,7 @@ export class ApprovalEngine {
         } else {
           this.dbCtx.sqlite.exec("ROLLBACK;");
         }
+        txActive = false;
         throw new SecurityBoundaryError(
           `Approval request '${approvalId}' expired at ${record.expires_at} and cannot be processed.`
         );
@@ -251,17 +254,14 @@ export class ApprovalEngine {
         .get(approvalId);
 
       this.dbCtx.sqlite.exec("COMMIT;");
+      txActive = false;
     } catch (err) {
-      // Only rollback if transaction is still open (expired branch may have committed EXPIRED status)
-      try {
-        if (this.dbCtx.sqlite.isTransaction) {
-          this.dbCtx.sqlite.exec("ROLLBACK;");
-        }
-      } catch {
+      if (txActive) {
+        txActive = false;
         try {
           this.dbCtx.sqlite.exec("ROLLBACK;");
         } catch {
-          // already rolled back or committed
+          // Do not allow rollback errors to mask the original error
         }
       }
       throw err;

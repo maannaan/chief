@@ -1,4 +1,6 @@
 import React from "react";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 (globalThis as any).React = React;
 import {
@@ -10,6 +12,7 @@ import {
 } from "@chief/types";
 import { ChiefApiClient, ChiefApiError } from "./api/client";
 import { AuditDrawer } from "./components/AuditDrawer";
+import { MissionDagView } from "./components/MissionDagView";
 import { MissionExecutePanel } from "./components/MissionExecutePanel";
 import { PlanApprovalCard } from "./components/PlanApprovalCard";
 import { TaskRow } from "./components/TaskRow";
@@ -25,6 +28,7 @@ import {
   isUncertainOutcome,
   parseTaskFailureInfo,
   parseUncertainOutcome,
+  resolveMissionPendingMicroApproval,
 } from "./state/missionControl";
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -1083,7 +1087,129 @@ async function runTests(): Promise<void> {
     }
   );
 
-  console.log(`\nStage 5.5 Increment 1–3 Results: ${passed}/${total} tests passed\n`);
+  await runTest(
+    "Stage 5.6 Inc 1: Approval load failure stays fail-closed & MissionDagView renders updated copy",
+    () => {
+      const mission = makeMission({
+        id: "m_exec",
+        status: "PLANNING",
+        tasks: [makeTask({ id: "t1", missionId: "m_exec", status: "PENDING" })],
+      });
+      const dag = makeDag({
+        missionId: "m_exec",
+      });
+
+      const pendingFlag = resolveMissionPendingMicroApproval({
+        mission,
+        approvals: [],
+        pendingMicroApprovals: {},
+        approvalsLoaded: false,
+      });
+      assertEqual(pendingFlag, undefined, "approvalsLoaded=false resolves pending flag to undefined");
+      assertEqual(
+        canExecuteMission(mission, dag, { hasPendingMicroApproval: pendingFlag }),
+        false,
+        "canExecuteMission stays fail-closed (false) when approvals failed to load"
+      );
+
+      const execHtml = renderToStaticMarkup(
+        React.createElement(MissionExecutePanel, {
+          mission,
+          dag,
+          hasPendingMicroApproval: pendingFlag,
+          pendingApprovalNotices: [],
+          unassignedApprovalNotices: [],
+          otherMissionNoticeCount: 0,
+          isExecuting: false,
+          isCancelling: false,
+          isReopening: false,
+          isReplanning: false,
+          executeSuccessMessage: null,
+          executeError: null,
+          cancelSuccessMessage: null,
+          cancelError: null,
+          reopenSuccessMessage: null,
+          reopenError: null,
+          replanError: null,
+          onExecute: async () => {},
+          onCancel: async () => {},
+          onReopen: async () => {},
+          onReplan: async () => {},
+        })
+      );
+      assert(
+        execHtml.includes("Verifying pending micro-approval state"),
+        "MissionExecutePanel shows unverified approval state warning when approvalsLoaded=false"
+      );
+
+      const dagHtml = renderToStaticMarkup(
+        React.createElement(MissionDagView, {
+          mission,
+          dag,
+          isLoading: false,
+          error: null,
+          onRefreshDag: () => {},
+        })
+      );
+      assert(!dagHtml.includes("Stage 5.3-D/E"), "stale Stage 5.3-D/E copy is removed from MissionDagView");
+      assert(
+        dagHtml.includes("micro-approval review, and audit log controls are active"),
+        "MissionDagView renders updated lifecycle controls copy"
+      );
+    }
+  );
+
+  await runTest(
+    "Stage 5.6 Inc 1: App.tsx lifecycle state consistency guards (cross-mission reset, audit refresh, approval error)",
+    () => {
+      const appSource = readFileSync(resolve(process.cwd(), "src/App.tsx"), "utf8");
+
+      // 1. Selection-change useEffect clears approvalWorkspaceRoot and trustCheckResult
+      const selectionEffectMatch = appSource.match(
+        /useEffect\(\(\) => \{\s*notifySelectedMissionChanged\(effectiveMissionId\);[\s\S]*?\}, \[([^\]]+)\]\);/
+      );
+      assert(selectionEffectMatch !== null, "selection-change useEffect exists in App.tsx");
+      const effectBody = selectionEffectMatch![0];
+      const effectDeps = selectionEffectMatch![1];
+      assert(
+        effectBody.includes('setApprovalWorkspaceRoot("")'),
+        "selection-change useEffect clears approvalWorkspaceRoot"
+      );
+      assert(
+        effectBody.includes("setTrustCheckResult(null)"),
+        "selection-change useEffect clears trustCheckResult"
+      );
+      assert(
+        !effectDeps.includes("approvalWorkspaceRoot") && !effectDeps.includes("trustCheckResult"),
+        "selection-change useEffect does not re-run on approvalWorkspaceRoot or trustCheckResult updates"
+      );
+
+      // 2. Audit refresh guard & call sites
+      assert(
+        appSource.includes(
+          "if (isAuditDrawerOpenRef.current && effectiveMissionIdRef.current === missionId)"
+        ),
+        "refreshOpenAuditLogsIfActive guards on both open drawer and active missionId"
+      );
+      const refreshCalls = appSource.match(/refreshOpenAuditLogsIfActive\(/g) ?? [];
+      assert(
+        refreshCalls.length >= 6,
+        `expected refreshOpenAuditLogsIfActive in all lifecycle handlers, found ${refreshCalls.length}`
+      );
+
+      // 3. loadApprovals invalidates on context change and surfaces errors fail-closed
+      assert(
+        appSource.includes("approvalsGuardRef.current.invalidate();") &&
+          appSource.includes("setApprovals([]);") &&
+          appSource.includes("setApprovalsLoaded(false);") &&
+          appSource.includes("setApprovalsError(message);") &&
+          appSource.includes("Approval State Load Error:"),
+        "App.tsx invalidates prior approvals on context change, resets on error, and renders approvalsError visibly"
+      );
+    }
+  );
+
+  console.log(`\nStage 5.5 + 5.6 Inc 1 Results: ${passed}/${total} tests passed\n`);
 }
 
 runTests().catch((err) => {

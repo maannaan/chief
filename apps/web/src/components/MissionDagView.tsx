@@ -140,8 +140,8 @@ export function MissionDagView({
 
       {isApproved && (
         <p style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginBottom: "0.75rem" }}>
-          Plan is approved and cryptographically bound. Execution, cancellation, and task retry
-          controls are active; micro-approval decision and audit drawers arrive in Stage 5.3-D/E.
+          Plan is approved and cryptographically bound. Execution, cancellation, task retry,
+          micro-approval review, and audit log controls are active.
         </p>
       )}
 

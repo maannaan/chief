@@ -17,7 +17,7 @@ import type {
   WorkspaceTrustCheckResponse,
   ChiefServerEvent,
 } from "@chief/types";
-import { ChiefApiClient } from "./api/client";
+import { ChiefApiClient, ChiefApiError } from "./api/client";
 import { useChiefSession } from "./hooks/useChiefSession";
 import { AuthBanner } from "./components/AuthBanner";
 import { WorkspaceTrustPanel } from "./components/WorkspaceTrustPanel";
@@ -132,6 +132,7 @@ export default function App() {
   // Approvals state (Milestone 3 runtime approvals)
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [approvalsLoaded, setApprovalsLoaded] = useState(false);
+  const [approvalsError, setApprovalsError] = useState<string | null>(null);
 
   // Stage 5.3-B / Stage 5.5 execution, cancellation, reopen, and re-plan state
   const [executingMissionId, setExecutingMissionId] = useState<string | null>(null);
@@ -183,6 +184,7 @@ export default function App() {
   const activeConversationIdRef = useRef<string | null>(null);
   const lastCredentialKeyRef = useRef<string | null>(null);
   const missionsRef = useRef<Mission[]>([]);
+  const isAuditDrawerOpenRef = useRef(false);
   const executeActionLockRef = useRef<string | null>(null);
   const cancelActionLockRef = useRef<string | null>(null);
   const reopenActionLockRef = useRef<string | null>(null);
@@ -195,6 +197,7 @@ export default function App() {
   effectiveMissionIdRef.current = effectiveMissionId;
   activeConversationIdRef.current = activeConversationId;
   missionsRef.current = missions;
+  isAuditDrawerOpenRef.current = isAuditDrawerOpen;
 
   const clientRef = useRef<ChiefApiClient | null>(null);
   const handleErrorRef = useRef<(err: unknown) => string>(() => "");
@@ -223,6 +226,7 @@ export default function App() {
     setMissionError(null);
     setApprovals([]);
     setApprovalsLoaded(false);
+    setApprovalsError(null);
     setExecutingMissionId(null);
     setCancellingMissionId(null);
     setReopeningMissionId(null);
@@ -318,6 +322,7 @@ export default function App() {
       }
       setApprovals(data);
       setApprovalsLoaded(true);
+      setApprovalsError(null);
       for (const approvalId of getStaleResolvedApprovalIds({
         snapshotNoticeIds,
         fetchedApprovals: data,
@@ -328,7 +333,12 @@ export default function App() {
       if (!approvalsGuardRef.current.isCurrent(seq)) {
         return;
       }
-      handleErrorRef.current(err);
+      const message = handleErrorRef.current(err);
+      setApprovals([]);
+      setApprovalsLoaded(false);
+      if (!(err instanceof ChiefApiError && (err.status === 401 || err.status === 403))) {
+        setApprovalsError(message);
+      }
     }
   }, []);
 
@@ -371,6 +381,15 @@ export default function App() {
       }
     }
   }, []);
+
+  const refreshOpenAuditLogsIfActive = useCallback(
+    (missionId: string) => {
+      if (isAuditDrawerOpenRef.current && effectiveMissionIdRef.current === missionId) {
+        void loadAuditLogs(missionId);
+      }
+    },
+    [loadAuditLogs]
+  );
 
   const handleServerEvent = useCallback(
     (event: ChiefServerEvent) => {
@@ -544,6 +563,8 @@ export default function App() {
   // Immediately clear stale DAG & execution feedback when active mission changes, and enforce mission-scoped drawer
   useEffect(() => {
     notifySelectedMissionChanged(effectiveMissionId);
+    setApprovalWorkspaceRoot("");
+    setTrustCheckResult(null);
     setExecuteSuccessMessage(null);
     setExecuteError(null);
     setCancelSuccessMessage(null);
@@ -564,12 +585,17 @@ export default function App() {
     dagGuardRef.current.invalidate();
     setSelectedDag(null);
     setDagError(null);
+    approvalsGuardRef.current.invalidate();
+    setApprovals([]);
+    setApprovalsLoaded(false);
+    setApprovalsError(null);
     if (effectiveMissionId && session.authStatus === "authenticated") {
       void loadMissionDag(effectiveMissionId);
+      void loadApprovals();
     } else {
       setIsLoadingDag(false);
     }
-  }, [effectiveMissionId, session.authStatus, loadMissionDag, notifySelectedMissionChanged]);
+  }, [effectiveMissionId, session.authStatus, loadMissionDag, loadApprovals, notifySelectedMissionChanged]);
 
   // Conversation handlers
   const handleCreateConversation = async () => {
@@ -795,6 +821,7 @@ export default function App() {
     try {
       const updated = await client.executeMission(missionId);
       await Promise.all([loadMissions(), loadApprovals(), loadMissionDag(missionId)]);
+      refreshOpenAuditLogsIfActive(missionId);
       if (effectiveMissionIdRef.current === missionId) {
         if (updated.status === "COMPLETED") {
           setExecuteSuccessMessage("Mission execution completed.");
@@ -836,6 +863,7 @@ export default function App() {
     try {
       await client.cancelMission(missionId);
       await Promise.all([loadMissions(), loadApprovals(), loadMissionDag(missionId)]);
+      refreshOpenAuditLogsIfActive(missionId);
       if (effectiveMissionIdRef.current === missionId) {
         setCancelSuccessMessage(
           "Mission cancelled (terminal). Inspect the workspace if any mutating task was in-flight."
@@ -889,16 +917,13 @@ export default function App() {
       // Clear stale approval/workspace-root bindings so prior approvals or trust state are never reused
       setApprovalWorkspaceRoot("");
       setTrustCheckResult(null);
-      const refreshes: Promise<unknown>[] = [
+      await Promise.all([
         loadMissions(),
         loadMissionDag(missionId),
         loadApprovals(),
         loadTrustedWorkspaces(),
-      ];
-      if (isAuditDrawerOpen && effectiveMissionIdRef.current === missionId) {
-        refreshes.push(loadAuditLogs(missionId));
-      }
-      await Promise.all(refreshes);
+      ]);
+      refreshOpenAuditLogsIfActive(missionId);
       if (effectiveMissionIdRef.current === missionId) {
         setReopenSuccessMessage(
           "Mission reopened into PLANNING. Prior approval and workspace bindings were cleared; complete fresh workspace trust verification and plan approval before executing."
@@ -982,7 +1007,9 @@ export default function App() {
 
       setApprovals(freshApprovals);
       setApprovalsLoaded(true);
+      setApprovalsError(null);
       setTrustedWorkspaces(freshTrustList.workspaces);
+      refreshOpenAuditLogsIfActive(originMissionId);
       if (effectiveMissionIdRef.current === originMissionId) {
         setSelectedDag(freshDag);
       }
@@ -1029,6 +1056,7 @@ export default function App() {
       try {
         const updated = await client.executeMission(originMissionId);
         await Promise.all([loadMissions(), loadApprovals(), loadMissionDag(originMissionId)]);
+        refreshOpenAuditLogsIfActive(originMissionId);
         if (effectiveMissionIdRef.current === originMissionId) {
           if (updated.status === "COMPLETED") {
             setExecuteSuccessMessage("Mission execution completed.");
@@ -1105,6 +1133,7 @@ export default function App() {
         loadMissions(),
         loadMissionDag(originMissionId),
       ]);
+      refreshOpenAuditLogsIfActive(originMissionId);
       if (
         shouldApplyApprovalDecisionFeedback({
           originMissionId,
@@ -1469,6 +1498,12 @@ export default function App() {
                       onCheckWorkspaceTrust={handleCheckWorkspaceTrust}
                       onApprovePlan={handleApprovePlan}
                     />
+                    {approvalsError && (
+                      <div className="alert-box error" style={{ marginTop: "0.75rem" }}>
+                        <strong>Approval State Load Error:</strong> {approvalsError} Execution remains
+                        blocked until pending micro-approval state can be verified.
+                      </div>
+                    )}
                     <MissionExecutePanel
                       mission={selectedMission}
                       dag={resolveDagForMission(selectedMission, selectedDag)}
