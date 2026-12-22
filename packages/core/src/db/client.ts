@@ -374,6 +374,74 @@ export function runDatabaseMigrations(sqlite: DatabaseSync): void {
       throw new Error(`Migration 8 failed and rolled back cleanly: ${(err as Error).message}`);
     }
   }
+
+  // Migration 9: Stage 5.9.1 Structured Artifacts & Provenance
+  const checkVersionRow8 = sqlite.prepare("PRAGMA user_version;").get() as Record<string, unknown> | undefined;
+  const versionAfter8 = checkVersionRow8 ? Number(Object.values(checkVersionRow8)[0] ?? 8) : 8;
+
+  if (versionAfter8 < 9) {
+    sqlite.exec("BEGIN IMMEDIATE TRANSACTION;");
+    try {
+      const artifactCols = new Set(
+        (sqlite.prepare("PRAGMA table_info(artifacts);").all() as Array<{ name: string }>).map((c) => c.name)
+      );
+
+      if (!artifactCols.has("mission_id")) {
+        sqlite.exec("ALTER TABLE artifacts ADD COLUMN mission_id TEXT NOT NULL DEFAULT '';");
+      }
+      if (!artifactCols.has("producing_role")) {
+        sqlite.exec("ALTER TABLE artifacts ADD COLUMN producing_role TEXT NOT NULL DEFAULT 'engineer';");
+      }
+      if (!artifactCols.has("producing_tool")) {
+        sqlite.exec("ALTER TABLE artifacts ADD COLUMN producing_tool TEXT NOT NULL DEFAULT 'write_file';");
+      }
+      if (!artifactCols.has("content")) {
+        sqlite.exec("ALTER TABLE artifacts ADD COLUMN content TEXT DEFAULT NULL;");
+      }
+      if (!artifactCols.has("content_ref")) {
+        sqlite.exec("ALTER TABLE artifacts ADD COLUMN content_ref TEXT DEFAULT NULL;");
+      }
+      if (!artifactCols.has("summary")) {
+        sqlite.exec("ALTER TABLE artifacts ADD COLUMN summary TEXT NOT NULL DEFAULT '';");
+      }
+      if (!artifactCols.has("content_hash")) {
+        sqlite.exec("ALTER TABLE artifacts ADD COLUMN content_hash TEXT NOT NULL DEFAULT '';");
+      }
+      if (!artifactCols.has("verification_status")) {
+        sqlite.exec("ALTER TABLE artifacts ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED';");
+      }
+      if (!artifactCols.has("evidence_ref")) {
+        sqlite.exec("ALTER TABLE artifacts ADD COLUMN evidence_ref TEXT DEFAULT NULL;");
+      }
+      if (!artifactCols.has("superseded")) {
+        sqlite.exec("ALTER TABLE artifacts ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0;");
+      }
+      if (!artifactCols.has("idempotency_key")) {
+        sqlite.exec("ALTER TABLE artifacts ADD COLUMN idempotency_key TEXT DEFAULT NULL;");
+      }
+
+      sqlite.exec(`
+        CREATE INDEX IF NOT EXISTS idx_artifacts_mission_id ON artifacts(mission_id);
+        CREATE INDEX IF NOT EXISTS idx_artifacts_task_superseded ON artifacts(task_id, superseded);
+      `);
+
+      // Backfill mission_id for any pre-existing artifact rows from tasks
+      sqlite.exec(`
+        UPDATE artifacts
+        SET mission_id = COALESCE(
+          (SELECT tasks.mission_id FROM tasks WHERE tasks.id = artifacts.task_id),
+          ''
+        )
+        WHERE mission_id = '';
+      `);
+
+      sqlite.exec("PRAGMA user_version = 9;");
+      sqlite.exec("COMMIT;");
+    } catch (err) {
+      sqlite.exec("ROLLBACK;");
+      throw new Error(`Migration 9 failed and rolled back cleanly: ${(err as Error).message}`);
+    }
+  }
 }
 
 export function initDatabase(dbPath?: string): DatabaseContext {

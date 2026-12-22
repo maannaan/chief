@@ -8,6 +8,8 @@ import type {
   Task,
   TaskRetryRequest,
 } from "@chief/types";
+import type { LlmProvider } from "../llm/index.js";
+import { ArtifactStore } from "./artifacts.js";
 import { PolicyEngine } from "../security/policy.js";
 import {
   assertPathWithinWorkspace,
@@ -143,20 +145,28 @@ export class ExecutionEngine {
   private policyEngine = new PolicyEngine();
   private approvalEngine: ApprovalEngine;
   private auditLogger: AuditLogger;
+  private artifactStore: ArtifactStore;
   private scheduler: SequentialDagScheduler;
 
   constructor(
     private missionManager: MissionManager,
-    private workspaceRegistry: WorkspaceRegistry
+    private workspaceRegistry: WorkspaceRegistry,
+    private llmProvider?: LlmProvider
   ) {
     this.approvalEngine = new ApprovalEngine(missionManager["dbCtx"]);
     this.auditLogger = new AuditLogger(missionManager["dbCtx"]);
+    this.artifactStore = new ArtifactStore(missionManager["dbCtx"]);
     this.scheduler = new SequentialDagScheduler(
       this,
       missionManager,
       workspaceRegistry,
-      this.auditLogger
+      this.auditLogger,
+      this.llmProvider
     );
+  }
+
+  public getArtifactStore(): ArtifactStore {
+    return this.artifactStore;
   }
 
   public getApprovalEngine(): ApprovalEngine {

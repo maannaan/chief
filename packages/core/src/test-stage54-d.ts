@@ -99,7 +99,7 @@ async function runStage54DTests() {
       const ver = Number(
         Object.values(mem.prepare("PRAGMA user_version;").get() as Record<string, unknown>)[0]
       );
-      assert.strictEqual(ver, 8);
+      assert.ok(ver >= 8, `Expected user_version >= 8, got ${ver}`);
 
       const mCols = new Set(
         (mem.prepare("PRAGMA table_info(missions);").all() as Array<{ name: string }>).map(
@@ -144,7 +144,7 @@ async function runStage54DTests() {
       const verAfter = Number(
         Object.values(mem.prepare("PRAGMA user_version;").get() as Record<string, unknown>)[0]
       );
-      assert.strictEqual(verAfter, 8);
+      assert.ok(verAfter >= 8, `Expected user_version >= 8, got ${verAfter}`);
       mem.close();
     }
   );

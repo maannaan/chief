@@ -88,16 +88,37 @@ export const approvals = sqliteTable("approvals", {
 
 export const artifacts = sqliteTable("artifacts", {
   id: text("id").primaryKey(),
+  missionId: text("mission_id").notNull().default(""),
   taskId: text("task_id")
     .notNull()
     .references(() => tasks.id, { onDelete: "cascade" }),
+  producingRole: text("producing_role", {
+    enum: ["researcher", "engineer", "reviewer"],
+  })
+    .notNull()
+    .default("engineer"),
+  producingTool: text("producing_tool").notNull().default("write_file"),
   filePath: text("file_path").notNull(),
   artifactType: text("artifact_type", {
-    enum: ["file", "diff", "report"],
+    enum: ["file", "diff", "report", "verification"],
   }).notNull(),
+  content: text("content"),
+  contentRef: text("content_ref"),
+  summary: text("summary").notNull().default(""),
+  contentHash: text("content_hash").notNull().default(""),
+  verificationStatus: text("verification_status", {
+    enum: ["UNVERIFIED", "VERIFIED", "FAILED"],
+  })
+    .notNull()
+    .default("UNVERIFIED"),
+  evidenceRef: text("evidence_ref"),
+  superseded: integer("superseded").notNull().default(0),
+  idempotencyKey: text("idempotency_key"),
   createdAt: text("created_at").notNull(),
 }, (table) => [
   index("idx_artifacts_task_id").on(table.taskId),
+  index("idx_artifacts_mission_id").on(table.missionId),
+  index("idx_artifacts_task_superseded").on(table.taskId, table.superseded),
 ]);
 
 export const auditLogs = sqliteTable("audit_logs", {
