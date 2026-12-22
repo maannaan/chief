@@ -11,6 +11,8 @@ import type {
   MissionStatus,
   AgentRole,
   ExecutionLease,
+  ArtifactReference,
+  ArtifactType,
 } from "@chief/types";
 import { missions, tasks, approvals, auditLogs } from "../db/schema.js";
 import {
@@ -20,7 +22,11 @@ import {
 } from "../mission/manager.js";
 import type { ExecutionEngine } from "./engine.js";
 import { computePlanHash, PlanValidationError } from "./plan-hash.js";
+import { SpecialistRunner, ToolNameSchema, validateToolParams } from "./specialist.js";
+import { toArtifactReference, verifyArtifactIntegrity } from "./artifacts.js";
+import type { LlmProvider } from "../llm/index.js";
 import { SecurityBoundaryError, type WorkspaceRegistry } from "../security/jail.js";
+import { computeContextHash, computePayloadHash } from "../security/approvals.js";
 import { redactSensitiveCredentials, type AuditLogger } from "../security/audit.js";
 import {
   READ_ONLY_TOOLS,
@@ -66,13 +72,101 @@ export class SequentialDagScheduler {
   private activeExecutionPromises = new Map<string, Promise<void>>();
   private shuttingDown = false;
   private inFlightShutdown: Promise<{ abortedCount: number; timedOut: boolean }> | null = null;
+  private specialistRunner?: SpecialistRunner;
 
   constructor(
     private executionEngine: ExecutionEngine,
     private missionManager: MissionManager,
     private workspaceRegistry: WorkspaceRegistry,
-    private auditLogger: AuditLogger
-  ) {}
+    private auditLogger: AuditLogger,
+    llmProvider?: LlmProvider
+  ) {
+    if (llmProvider) {
+      this.specialistRunner = new SpecialistRunner(llmProvider);
+    }
+  }
+
+  private getUpstreamArtifactRefs(task: Task, allTasks: Task[]): ArtifactReference[] {
+    const depIds = new Set(task.dependencies ?? []);
+    if (depIds.size === 0) return [];
+    const doneDeps = allTasks.filter((t) => depIds.has(t.id) && t.status === "DONE");
+    const store = this.executionEngine.getArtifactStore();
+    const refs: ArtifactReference[] = [];
+    for (const dep of doneDeps) {
+      const arts = store.listTaskArtifacts(dep.id, { includeSuperseded: false });
+      for (const art of arts) {
+        if (!verifyArtifactIntegrity(art)) {
+          throw new SecurityBoundaryError(
+            `Upstream artifact '${art.artifactId}' from task '${dep.id}' failed content hash integrity verification.`
+          );
+        }
+        refs.push(toArtifactReference(art));
+      }
+    }
+    return refs;
+  }
+
+  private recordToolArtifactIfApplicable(input: {
+    missionId: string;
+    task: Task;
+    tool: ToolName;
+    params: Record<string, unknown>;
+    output: unknown;
+    idempotencyKey: string;
+  }): void {
+    let artifactType: ArtifactType | null = null;
+    if (input.tool === "write_file") artifactType = "file";
+    else if (input.tool === "inspect_diff") artifactType = "diff";
+    else if (input.tool === "run_approved_verification") artifactType = "verification";
+    else if (input.tool === "execute_approved_command") artifactType = "report";
+    if (!artifactType) return;
+
+    const rawOut =
+      typeof input.output === "string"
+        ? input.output
+        : JSON.stringify(input.output ?? "");
+    const filePath =
+      typeof input.params.path === "string" ? input.params.path : undefined;
+    const content =
+      input.tool === "write_file" && typeof input.params.content === "string"
+        ? input.params.content
+        : rawOut;
+    const summary =
+      rawOut.trim().slice(0, 300) ||
+      `${input.tool} completed for task '${input.task.title}'.`;
+
+    this.executionEngine.getArtifactStore().recordArtifact({
+      missionId: input.missionId,
+      taskId: input.task.id,
+      producingRole: input.task.agentRole,
+      producingTool: input.tool,
+      artifactType,
+      filePath,
+      content,
+      summary,
+      idempotencyKey: input.idempotencyKey,
+    });
+  }
+
+  private recordTaskReportArtifact(input: {
+    missionId: string;
+    task: Task;
+    producingTool: ToolName;
+    outputSummary: string;
+  }): void {
+    const trimmed = input.outputSummary.trim();
+    if (!trimmed) return;
+    this.executionEngine.getArtifactStore().recordArtifact({
+      missionId: input.missionId,
+      taskId: input.task.id,
+      producingRole: input.task.agentRole,
+      producingTool: input.producingTool,
+      artifactType: "report",
+      content: trimmed,
+      summary: trimmed.slice(0, 300),
+      idempotencyKey: `${input.missionId}:${input.task.id}:report`,
+    });
+  }
 
   public isExecuting(missionId: string): boolean {
     if (this.activeExecutions.has(missionId)) {
@@ -1617,8 +1711,36 @@ export class SequentialDagScheduler {
 
         // Handle Resuming WAITING_APPROVAL Task
         if (currentTask.status === "WAITING_APPROVAL") {
+          const failClosedWaitingTask = async (reason: string): Promise<Mission> => {
+            assertFenced("failing non-resumable WAITING_APPROVAL task");
+            await this.missionManager["dbCtx"].db
+              .update(tasks)
+              .set({
+                status: "FAILED",
+                errorMessage: reason,
+                currentApprovalId: null,
+                currentTool: null,
+                completedAt: new Date().toISOString(),
+              })
+              .where(eq(tasks.id, currentTask.id));
+
+            this.missionManager["emitEvent"]({
+              type: "task_status",
+              taskId: currentTask.id,
+              status: "FAILED",
+              timestamp: new Date().toISOString(),
+            });
+
+            await this.missionManager.transitionMissionStatus(
+              missionId,
+              "FAILED",
+              `Task '${currentTask.id}' failed: ${reason}`
+            );
+            return (await this.missionManager.getMission(missionId))!;
+          };
+
           if (!currentTask.currentApprovalId) {
-            throw new SecurityBoundaryError(
+            return failClosedWaitingTask(
               `Task '${currentTask.id}' in WAITING_APPROVAL is missing currentApprovalId.`
             );
           }
@@ -1629,9 +1751,14 @@ export class SequentialDagScheduler {
             .where(eq(approvals.id, currentTask.currentApprovalId));
 
           if (!approvalRecord) {
-            throw new EntityNotFoundError(
-              "ApprovalRequest",
-              currentTask.currentApprovalId
+            return failClosedWaitingTask(
+              `Approval request '${currentTask.currentApprovalId}' was not found.`
+            );
+          }
+
+          if (approvalRecord.taskId !== currentTask.id) {
+            return failClosedWaitingTask(
+              `Approval request '${currentTask.currentApprovalId}' is bound to task '${approvalRecord.taskId}', not '${currentTask.id}'.`
             );
           }
 
@@ -1647,43 +1774,93 @@ export class SequentialDagScheduler {
           }
 
           if (approvalRecord.status === "REJECTED") {
-            assertFenced("committing rejection failure");
-
-            // Operator rejected the action
-            const rejectMsg = `Human rejected approval request '${currentTask.currentApprovalId}'.`;
-            await this.missionManager["dbCtx"].db
-              .update(tasks)
-              .set({
-                status: "FAILED",
-                errorMessage: rejectMsg,
-                completedAt: new Date().toISOString(),
-              })
-              .where(eq(tasks.id, currentTask.id));
-
-            this.missionManager["emitEvent"]({
-              type: "task_status",
-              taskId: currentTask.id,
-              status: "FAILED",
-              timestamp: new Date().toISOString(),
-            });
-
-            await this.missionManager.transitionMissionStatus(
-              missionId,
-              "FAILED",
-              `Task '${currentTask.id}' failed: ${rejectMsg}`
+            return failClosedWaitingTask(
+              `Human rejected approval request '${currentTask.currentApprovalId}'.`
             );
-            return (await this.missionManager.getMission(missionId))!;
+          }
+
+          if (approvalRecord.status !== "APPROVED") {
+            return failClosedWaitingTask(
+              `Approval request '${currentTask.currentApprovalId}' is in non-resumable status '${approvalRecord.status}'.`
+            );
+          }
+
+          if (new Date(approvalRecord.expiresAt) <= new Date()) {
+            await this.missionManager["dbCtx"].db
+              .update(approvals)
+              .set({ status: "EXPIRED" })
+              .where(eq(approvals.id, approvalRecord.id));
+            return failClosedWaitingTask(
+              `Approval request '${currentTask.currentApprovalId}' expired at ${approvalRecord.expiresAt}.`
+            );
           }
 
           if (approvalRecord.status === "APPROVED") {
             assertFenced("resuming approved task");
 
-            // Resume the exact persisted action without regenerating parameters
-            const toolName = (currentTask.currentTool ??
+            // Resume the exact persisted action without regenerating parameters,
+            // revalidating tool name, actionType, workspace, payload hash, and strict schema
+            // before transitioning/invoking.
+            const rawToolName =
+              currentTask.currentTool ??
               (approvalRecord.actionType === "file_write"
                 ? "write_file"
-                : "run_approved_verification")) as ToolName;
-            const params = JSON.parse(approvalRecord.payload);
+                : "run_approved_verification");
+
+            const parsedTool = ToolNameSchema.safeParse(rawToolName);
+            if (!parsedTool.success) {
+              return failClosedWaitingTask(
+                `Stored tool '${rawToolName}' for approval '${currentTask.currentApprovalId}' is invalid.`
+              );
+            }
+            const toolName = parsedTool.data;
+
+            const expectedActionType = toolName === "write_file" ? "file_write" : "command_exec";
+            if (approvalRecord.actionType !== expectedActionType) {
+              return failClosedWaitingTask(
+                `Stored tool '${toolName}' (actionType '${expectedActionType}') mismatches approval actionType '${approvalRecord.actionType}'.`
+              );
+            }
+
+            if (approvalRecord.workspaceRoot !== approvedCanonicalWorkspace) {
+              return failClosedWaitingTask(
+                `Approval request '${currentTask.currentApprovalId}' is bound to workspace '${approvalRecord.workspaceRoot}', not '${approvedCanonicalWorkspace}'.`
+              );
+            }
+
+            let params: Record<string, unknown>;
+            try {
+              const rawParsed = JSON.parse(approvalRecord.payload);
+              if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+                throw new Error("Approval payload must be a JSON object.");
+              }
+              validateToolParams(toolName, rawParsed as Record<string, unknown>);
+              params = rawParsed as Record<string, unknown>;
+            } catch (parseErr) {
+              return failClosedWaitingTask(
+                `Stored invocation payload for approval '${currentTask.currentApprovalId}' failed validation: ${
+                  parseErr instanceof Error ? parseErr.message : String(parseErr)
+                }`
+              );
+            }
+
+            const expectedContextHash = computeContextHash({
+              missionId,
+              taskId: currentTask.id,
+              agentRole: currentTask.agentRole,
+              toolName,
+              actionType: expectedActionType,
+              workspaceRoot: approvedCanonicalWorkspace,
+              paramsOrPayload: params,
+            });
+            const isContextHashMatch = expectedContextHash === approvalRecord.payloadHash;
+            const isDirectPayloadMatch =
+              computePayloadHash(approvalRecord.payload) === approvalRecord.payloadHash;
+            if (!isContextHashMatch && !isDirectPayloadMatch) {
+              return failClosedWaitingTask(
+                `Stored invocation payload hash mismatch for approval '${currentTask.currentApprovalId}'.`
+              );
+            }
 
             if (currentMission.status === "WAITING_APPROVAL") {
               await this.missionManager.transitionMissionStatus(missionId, "EXECUTING");
@@ -1715,17 +1892,140 @@ export class SequentialDagScheduler {
               assertFenced("committing approved task completion");
 
               if (res.status === "COMPLETED") {
-                await this.missionManager.transitionTaskStatus(
-                  currentTask.id,
-                  "VERIFYING"
-                );
-                await this.missionManager.transitionTaskStatus(
-                  currentTask.id,
-                  "DONE",
+                await this.missionManager["dbCtx"].db
+                  .update(tasks)
+                  .set({ currentApprovalId: null, currentTool: null })
+                  .where(eq(tasks.id, currentTask.id));
+
+                const rawApprovedOut =
                   typeof res.output === "string"
                     ? res.output
-                    : JSON.stringify(res.output)
-                );
+                    : JSON.stringify(res.output ?? "");
+
+                this.recordToolArtifactIfApplicable({
+                  missionId,
+                  task: currentTask,
+                  tool: toolName,
+                  params,
+                  output: res.output,
+                  idempotencyKey: `${missionId}:${currentTask.id}:approved:${currentTask.currentApprovalId}:${toolName}`,
+                });
+
+                if (!options.taskActions?.[currentTask.id] && this.specialistRunner) {
+                  let contToolSeq = 0;
+                  let lastContTool: ToolName = toolName;
+                  const upstreamArtifacts = this.getUpstreamArtifactRefs(
+                    currentTask,
+                    currentMission.tasks
+                  );
+                  const contRes = await this.specialistRunner.runTask({
+                    mission: currentMission,
+                    task: currentTask,
+                    upstreamTasks: currentMission.tasks,
+                    upstreamArtifacts,
+                    workspaceRoot: approvedCanonicalWorkspace,
+                    executionScope: mission.executionScope,
+                    signal: controller.signal,
+                    initialSteps: [{ step: 1, tool: toolName, output: rawApprovedOut }],
+                    assertFenced,
+                    invokeTool: async ({ tool, params: stepParams }) => {
+                      lastContTool = tool;
+                      await this.missionManager["dbCtx"].db
+                        .update(tasks)
+                        .set({ currentTool: tool })
+                        .where(eq(tasks.id, currentTask.id));
+                      const stepRes = await this.executionEngine.invokeTool({
+                        missionId,
+                        taskId: currentTask.id,
+                        role: currentTask.agentRole,
+                        tool,
+                        params: stepParams,
+                        workspaceRoot: approvedCanonicalWorkspace,
+                        executionScope: mission.executionScope ?? undefined,
+                        signal: controller.signal,
+                      });
+                      if (stepRes.status === "COMPLETED") {
+                        this.recordToolArtifactIfApplicable({
+                          missionId,
+                          task: currentTask,
+                          tool,
+                          params: stepParams,
+                          output: stepRes.output,
+                          idempotencyKey: `${missionId}:${currentTask.id}:cont:${++contToolSeq}:${tool}`,
+                        });
+                      }
+                      return stepRes;
+                    },
+                  });
+
+                  if (contRes.status === "ABORTED" || controller.signal.aborted) {
+                    return (await this.missionManager.getMission(missionId))!;
+                  }
+                  if (contRes.status === "WAITING_APPROVAL") {
+                    assertFenced("setting WAITING_APPROVAL status");
+                    await this.missionManager["dbCtx"].db
+                      .update(tasks)
+                      .set({
+                        currentApprovalId: contRes.approvalId,
+                        currentTool: contRes.tool,
+                      })
+                      .where(eq(tasks.id, currentTask.id));
+                    await this.missionManager.transitionMissionStatus(
+                      missionId,
+                      "WAITING_APPROVAL"
+                    );
+                    return (await this.missionManager.getMission(missionId))!;
+                  }
+                  if (contRes.status === "BLOCKED") {
+                    assertFenced("committing blocked task");
+                    await this.missionManager.transitionTaskStatus(
+                      currentTask.id,
+                      "FAILED",
+                      undefined,
+                      contRes.error
+                    );
+                    await this.missionManager.transitionMissionStatus(
+                      missionId,
+                      "FAILED",
+                      `Task '${currentTask.id}' blocked: ${contRes.error}`
+                    );
+                    return (await this.missionManager.getMission(missionId))!;
+                  }
+
+                  assertFenced("committing specialist completion");
+                  this.recordTaskReportArtifact({
+                    missionId,
+                    task: currentTask,
+                    producingTool: lastContTool,
+                    outputSummary: contRes.outputSummary,
+                  });
+                  await this.missionManager["dbCtx"].db
+                    .update(tasks)
+                    .set({ currentApprovalId: null, currentTool: null })
+                    .where(eq(tasks.id, currentTask.id));
+                  await this.missionManager.transitionTaskStatus(currentTask.id, "VERIFYING");
+                  await this.missionManager.transitionTaskStatus(
+                    currentTask.id,
+                    "DONE",
+                    contRes.outputSummary
+                  );
+                } else {
+                  this.recordTaskReportArtifact({
+                    missionId,
+                    task: currentTask,
+                    producingTool: toolName,
+                    outputSummary: rawApprovedOut,
+                  });
+                  await this.missionManager.transitionTaskStatus(
+                    currentTask.id,
+                    "VERIFYING"
+                  );
+                  await this.missionManager.transitionTaskStatus(
+                    currentTask.id,
+                    "DONE",
+                    rawApprovedOut
+                  );
+                }
               } else if (res.status === "BLOCKED") {
                 await this.missionManager.transitionTaskStatus(
                   currentTask.id,
@@ -1773,7 +2073,128 @@ export class SequentialDagScheduler {
             "IN_PROGRESS"
           );
 
-          // Resolve tool action
+          if (!options.taskActions?.[currentTask.id] && this.specialistRunner) {
+            try {
+              let specToolSeq = 0;
+              let lastSpecTool: ToolName = "read_file";
+              const upstreamArtifacts = this.getUpstreamArtifactRefs(
+                currentTask,
+                currentMission.tasks
+              );
+              const specRes = await this.specialistRunner.runTask({
+                mission: currentMission,
+                task: currentTask,
+                upstreamTasks: currentMission.tasks,
+                upstreamArtifacts,
+                workspaceRoot: approvedCanonicalWorkspace,
+                executionScope: mission.executionScope,
+                signal: controller.signal,
+                assertFenced,
+                invokeTool: async ({ tool, params }) => {
+                  lastSpecTool = tool;
+                  await this.missionManager["dbCtx"].db
+                    .update(tasks)
+                    .set({ currentTool: tool })
+                    .where(eq(tasks.id, currentTask.id));
+                  const stepRes = await this.executionEngine.invokeTool({
+                    missionId,
+                    taskId: currentTask.id,
+                    role: currentTask.agentRole,
+                    tool,
+                    params,
+                    workspaceRoot: approvedCanonicalWorkspace,
+                    executionScope: mission.executionScope ?? undefined,
+                    signal: controller.signal,
+                  });
+                  if (stepRes.status === "COMPLETED") {
+                    this.recordToolArtifactIfApplicable({
+                      missionId,
+                      task: currentTask,
+                      tool,
+                      params,
+                      output: stepRes.output,
+                      idempotencyKey: `${missionId}:${currentTask.id}:step:${++specToolSeq}:${tool}`,
+                    });
+                  }
+                  return stepRes;
+                },
+              });
+
+              if (specRes.status === "ABORTED" || controller.signal.aborted) {
+                return (await this.missionManager.getMission(missionId))!;
+              }
+
+              if (specRes.status === "WAITING_APPROVAL") {
+                assertFenced("setting WAITING_APPROVAL status");
+                await this.missionManager["dbCtx"].db
+                  .update(tasks)
+                  .set({
+                    currentApprovalId: specRes.approvalId,
+                    currentTool: specRes.tool,
+                  })
+                  .where(eq(tasks.id, currentTask.id));
+                await this.missionManager.transitionMissionStatus(
+                  missionId,
+                  "WAITING_APPROVAL"
+                );
+                return (await this.missionManager.getMission(missionId))!;
+              }
+
+              if (specRes.status === "BLOCKED") {
+                assertFenced("committing task blocked status");
+                await this.missionManager.transitionTaskStatus(
+                  currentTask.id,
+                  "FAILED",
+                  undefined,
+                  specRes.error
+                );
+                await this.missionManager.transitionMissionStatus(
+                  missionId,
+                  "FAILED",
+                  `Task '${currentTask.id}' blocked: ${specRes.error}`
+                );
+                return (await this.missionManager.getMission(missionId))!;
+              }
+
+              assertFenced("committing specialist task completion");
+              this.recordTaskReportArtifact({
+                missionId,
+                task: currentTask,
+                producingTool: lastSpecTool,
+                outputSummary: specRes.outputSummary,
+              });
+              await this.missionManager["dbCtx"].db
+                .update(tasks)
+                .set({ currentApprovalId: null, currentTool: null })
+                .where(eq(tasks.id, currentTask.id));
+              await this.missionManager.transitionTaskStatus(currentTask.id, "VERIFYING");
+              await this.missionManager.transitionTaskStatus(
+                currentTask.id,
+                "DONE",
+                specRes.outputSummary
+              );
+            } catch (err: any) {
+              if (controller.signal.aborted) {
+                return (await this.missionManager.getMission(missionId))!;
+              }
+              assertFenced("committing specialist task error");
+              await this.missionManager.transitionTaskStatus(
+                currentTask.id,
+                "FAILED",
+                undefined,
+                err.message
+              );
+              await this.missionManager.transitionMissionStatus(
+                missionId,
+                "FAILED",
+                `Task '${currentTask.id}' execution error: ${err.message}`
+              );
+              return (await this.missionManager.getMission(missionId))!;
+            }
+            continue;
+          }
+
+          // Deterministic taskActions override or legacy fallback when no LLM provider is configured
           const action =
             options.taskActions?.[currentTask.id] ??
             this.resolveDefaultTaskAction(currentTask);
@@ -1821,6 +2242,25 @@ export class SequentialDagScheduler {
               return (await this.missionManager.getMission(missionId))!;
             } else if (res.status === "COMPLETED") {
               assertFenced("committing task completion");
+              const actionOut =
+                typeof res.output === "string"
+                  ? res.output
+                  : JSON.stringify(res.output);
+
+              this.recordToolArtifactIfApplicable({
+                missionId,
+                task: currentTask,
+                tool: action.tool,
+                params: action.params,
+                output: res.output,
+                idempotencyKey: `${missionId}:${currentTask.id}:action:${action.tool}`,
+              });
+              this.recordTaskReportArtifact({
+                missionId,
+                task: currentTask,
+                producingTool: action.tool,
+                outputSummary: actionOut,
+              });
 
               await this.missionManager.transitionTaskStatus(
                 currentTask.id,
@@ -1829,9 +2269,7 @@ export class SequentialDagScheduler {
               await this.missionManager.transitionTaskStatus(
                 currentTask.id,
                 "DONE",
-                typeof res.output === "string"
-                  ? res.output
-                  : JSON.stringify(res.output)
+                actionOut
               );
             } else if (res.status === "BLOCKED") {
               assertFenced("committing task blocked status");

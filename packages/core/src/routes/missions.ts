@@ -842,4 +842,35 @@ export const missionRoutes: FastifyPluginAsync<MissionRoutesOptions> = async (
       return reply.status(400).send({ error: "RetryError", message });
     }
   });
+
+  // GET /api/missions/:id/artifacts - List structured artifacts for a mission
+  fastify.get<{
+    Params: { id: string };
+    Querystring: { includeSuperseded?: string };
+  }>("/api/missions/:id/artifacts", async (request, reply) => {
+    const executionEngine = options.executionEngine;
+    if (!executionEngine) {
+      return reply.status(503).send({
+        error: "ServiceUnavailable",
+        message: "Execution engine is not configured on mission routes.",
+      });
+    }
+
+    const mission = await missionManager.getMission(request.params.id);
+    if (!mission) {
+      return reply.status(404).send({
+        error: "NotFound",
+        message: `Mission '${request.params.id}' was not found.`,
+      });
+    }
+
+    const includeSuperseded = request.query.includeSuperseded === "true";
+    const artifacts = executionEngine
+      .getArtifactStore()
+      .listMissionArtifacts(request.params.id, { includeSuperseded });
+    return reply.status(200).send({
+      missionId: request.params.id,
+      artifacts,
+    });
+  });
 };

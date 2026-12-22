@@ -84,10 +84,20 @@ export async function buildServer(options?: BuildServerOptions): Promise<ServerI
     options?.workspaceRoots ?? [process.cwd()],
     dbCtx
   );
-  const executionEngine = new ExecutionEngine(missionManager, workspaceRegistry);
+  const llmProvider = options?.llmProvider ?? createLlmProvider();
+  const hasConfiguredExecutionLlm = Boolean(
+    options?.llmProvider ||
+      process.env.NODE_ENV === "production" ||
+      process.env.CHIEF_LLM_PROVIDER ||
+      process.env.CHIEF_LLM_MODEL
+  );
+  const executionEngine = new ExecutionEngine(
+    missionManager,
+    workspaceRegistry,
+    hasConfiguredExecutionLlm ? llmProvider : undefined
+  );
   const memoryStore = new MemoryStore(dbCtx);
   const conversationManager = new ConversationManager(dbCtx);
-  const llmProvider = options?.llmProvider ?? createLlmProvider();
   const intentAnalyzer = new IntentAnalyzer(llmProvider, memoryStore);
   const missionPlanner = new MissionPlanner(llmProvider);
 
@@ -415,6 +425,8 @@ export * from "./memory/index.js";
 export * from "./llm/index.js";
 export * from "./planning/index.js";
 export * from "./execution/plan-hash.js";
+export * from "./execution/artifacts.js";
 export * from "./execution/scheduler.js";
+export * from "./execution/specialist.js";
 export * from "./execution/engine.js";
 export * from "./security/identity.js";

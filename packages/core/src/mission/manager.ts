@@ -1022,6 +1022,15 @@ export class MissionManager {
         )
         .run(now, taskId);
 
+      // Mark prior non-superseded artifacts from this task as superseded inside the retry transaction
+      this.dbCtx.sqlite
+        .prepare(
+          `UPDATE artifacts
+           SET superseded = 1
+           WHERE task_id = ? AND COALESCE(superseded, 0) = 0`
+        )
+        .run(taskId);
+
       // Safe downstream dependency recovery in topological order
       const allTaskRows = this.dbCtx.sqlite
         .prepare("SELECT * FROM tasks WHERE mission_id = ? ORDER BY sequence_order ASC, id ASC")
@@ -1572,6 +1581,17 @@ export class MissionManager {
               timestamp: now,
             });
           }
+        }
+      }
+
+      if (restoredTaskIds.length > 0) {
+        const supersedeArtifactStmt = this.dbCtx.sqlite.prepare(
+          `UPDATE artifacts
+           SET superseded = 1
+           WHERE task_id = ? AND COALESCE(superseded, 0) = 0`
+        );
+        for (const rtId of restoredTaskIds) {
+          supersedeArtifactStmt.run(rtId);
         }
       }
 
